@@ -79,7 +79,9 @@ function cleanImages(raw: unknown): SessionImage[] {
     for (const item of raw) {
         if (!item || typeof item !== "object") continue;
         const o = item as Record<string, unknown>;
-        const path = typeof o.path === "string" ? o.path.trim() : "";
+        const rawPath = typeof o.path === "string" ? o.path.trim() : "";
+        // 只保留插件 images/ 目录下的安全单层路径，防止脏存档引发路径穿越
+        const path = rawPath && !rawPath.includes("..") && /^images\/[A-Za-z0-9._-]+$/.test(rawPath) ? rawPath : "";
         const url = typeof o.url === "string" ? o.url.trim() : "";
         // 两个都没有 = 这张图根本找不回来，留着只会显示破图
         if (!path && !url) continue;

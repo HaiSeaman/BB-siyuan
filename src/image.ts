@@ -272,9 +272,11 @@ export function buildMultipart(
     for (const p of parts) {
         chunks.push(encoder.encode("--" + boundary + CRLF));
         if (p.file) {
+            // 清洗文件名里的引号和换行，避免破坏 multipart 边界头
+            const safeName = String(p.file.name || "image.png").replace(/[\r\n"]/g, "_");
             chunks.push(
                 encoder.encode(
-                    `Content-Disposition: form-data; name="${p.name}"; filename="${p.file.name}"` + CRLF
+                    `Content-Disposition: form-data; name="${p.name}"; filename="${safeName}"` + CRLF
                 )
             );
             chunks.push(encoder.encode("Content-Type: " + p.file.mime + CRLF + CRLF));
@@ -433,11 +435,12 @@ export function sizeSlug(size: string): string {
     return s || "size";
 }
 
-/** 存图用的文件名。带上尺寸和序号，一眼能看出是哪张 */
-export function imageFileName(d: Date, size: string, index: number, mime = "image/png"): string {
+/** 存图用的文件名。带上尺寸、序号与可选防重后缀（不传保持兼容格式） */
+export function imageFileName(d: Date, size: string, index: number, mime = "image/png", suffix = ""): string {
     const ext = /jpe?g/i.test(mime) ? "jpg" : /webp/i.test(mime) ? "webp" : "png";
     const tail = index > 1 ? "-" + index : "";
-    return `img-${stampOf(d)}-${sizeSlug(size)}${tail}.${ext}`;
+    const extra = suffix ? "-" + String(suffix).replace(/[^A-Za-z0-9]/g, "").slice(0, 8) : "";
+    return `img-${stampOf(d)}-${sizeSlug(size)}${tail}${extra}.${ext}`;
 }
 
 /** 把 data URL 拆回字节，保存文件要用 */

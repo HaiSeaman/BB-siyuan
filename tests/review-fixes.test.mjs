@@ -22,7 +22,7 @@ console.log("1. 停止后台图片文件名不再撞车：");
 {
     const src = readFileSync("src/ui/ChatPanel.svelte", "utf8");
     // 正文插图搬盘那段必须带下标变量，不能硬传 1
-    const m = src.match(/imageFileName\(new Date\(\), "msg", (\w+), realMime\)/);
+    const m = src.match(/imageFileName\(new Date\(\), "msg", (\w+), realMime(?:,\s*\w+)?\)/);
     ok("传的是循环下标而不是固定 1", !!m, "没找到带下标的调用");
     ok("下标变量是 imgIdx", m?.[1] === "imgIdx", m?.[1]);
     // 必须有 imgIdx++ 

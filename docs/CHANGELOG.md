@@ -2,7 +2,42 @@
 
 按用户能感知的「做了什么」来记，不记代码细节（那在 `ARCHITECTURE.md` 里）。
 
-当前版本：**1.4.0** ｜ [English](CHANGELOG.en.md)
+当前版本：**1.5.0** ｜ [English](CHANGELOG.en.md)
+
+---
+
+## v1.5.0
+
+**主题：全新克制排版、一键打通思源笔记读写闭环、支持看图对话，并完成全链路安全与协议加固。**
+
+### 新增：与思源笔记的一键闭环
+
+- **助手回复写入笔记**：每条文本回复新增 **「插入笔记」**（优先插在光标处，否则追加至当前文档末尾）与 **「存为新笔记」**（新建思源文档）。
+- **生成图片入库插入**：图片卡片新增 **「插入笔记」**，通过 `/api/asset/upload` 上传进思源 `assets/` 后插入 Markdown 图片，桌面与手机均稳定可用。
+- **主动引用上下文**：对话输入舱新增 **「引用 ▾」** 菜单，支持引用编辑器选中文字或当前文档正文（显示估算 token，可一键移除，仅主动引用时发送）。
+- **右键二级菜单**：思源右键菜单收拢为 **「AI 生成」** 子菜单，点击模板时自动带入选中文字。
+
+### 新增：Vision 看图对话
+
+- **「引用 ▾ → 附带图片（看图）」** 支持在对话模式下附带 PNG/JPG/WEBP 图片给多模态模型。
+- OpenAI（`image_url`）、Anthropic（`image` base64）、Gemini（`inlineData`）三协议全支持；图片不写入 `sessions.json`。
+
+### 改进：全新 UI 与排版（方案 A）
+
+- **主界面降噪**：移除顶部常驻提示词条与重复模板提示；MCP 状态行轻量化下移至输入舱上方；空态居中展示并带快捷模板入口。
+- **一体化输入舱**：合并自适应无拖拽角文本框与操作栏，`对话 | 生图` 分段切换；生图参数（`图库目录 / 上传 / 2K / 16:9 / 优化`）按需展开，避免默认 400px 侧栏横向溢出。
+- **全高抽屉与主从设置页**：设置、模板、MCP、历史全高覆盖面板（消除底部露出输入区的夹心感）；设置拆分 **「API 与模型 / 对话参数」** 双 Tab，API 列表与详情页分离，新增 API Key 显隐切换与清晰的**行式模型列表**（勾选框 + 点名切换 + 分类标签 + `⋯` 菜单）。
+- **深浅色主题与细节打磨**：统一 `--ai-*` scoped 令牌，清零 `<11px` 中文字号与冲突硬编码橙色，生图采用独立钢蓝标记；模板与 MCP 抽屉统一 `编辑 / 删除` 文案、返回头部、线性 SVG 图标与内联删除确认。
+
+### 修复：安全、可靠性与协议兼容
+
+- **桌面端报错正文透传**：`streamViaNative` 先缓冲非 2xx 错误体（上限 2KB）再结束，恢复 `errors.ts` 中文错误识别；`streamViaFetch` 补调 `decoder.decode()` flush 尾部字节。
+- **手机端图片下载防损坏**：`kernel` 转发通道拒绝把二进制 `image/*` 响应按 UTF-8 转码。
+- **路径穿越与 XSS 防护**：`safeImageRel()` 校验仅允许 `images/` 单层安全文件名；`sanitizeHtml` 升级为 `DOMParser` 白名单清洗。
+- **MCP 写保护与泄漏修复**：接通 `isWriteLike()` 内联确认条（`允许一次 / 拒绝`）；修复 `mcp-sse.ts` 定时器泄漏与 `mcp-stdio.ts` `error` 回调的 `isCurrent()` 守卫。
+- **可靠性与跨平台**：新增 `flushSettings()` 在关闭/切后台立刻落盘，`saveData` 失败改为提示；移除默认硬编码局域网地址；`isWindowsHost()` 优先按盘符判断平台；`migrate.ts` 复用 `SIZES`/`RATIOS`；`tokens.ts` 区分 CJK/ASCII 估算。
+- **协议与图片细节**：Gemini URL 模型名编码、合并连续 `user`、`off` 省略 `thinkingConfig`；OpenAI `o*`/`gpt-5` 使用 `max_completion_tokens`；损坏工具参数标 `argsError` 并回灌模型；`buildMultipart` 转义文件名、`imageFileName` 加防撞随机后缀；生图 400 涉及 `response_format` 自动去掉重试；`copyImage` 改用 `<canvas>` 真正转码 PNG；会话切换/卸载清理 `refThumbs`。
+- **测试**：`panel-realpath.test.mjs` 改为跨平台临时目录，新增 `hardening-and-bridge.test.mjs`（全仓 **51 个测试文件 / 1524 项断言全部通过**）。
 
 ---
 

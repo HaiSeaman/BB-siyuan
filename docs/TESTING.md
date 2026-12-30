@@ -2,9 +2,11 @@
 
 > 这个项目按铁律**不做 GUI 点击测试**（不弹窗、不开浏览器、不启桌面软件）。但界面按钮能不能点，照样能验证 —— 见第三节。
 
-当前版本：**1.4.0** ｜ [English](TESTING.en.md)
+当前版本：**1.5.0** ｜ [English](TESTING.en.md)
 
-**当前规模：50 个测试文件 / 1496 项断言，全部通过。**
+**当前规模：51 个测试文件 / 1524 项断言，全部通过。**
+
+> v1.5.0 补充：`panel-realpath.test.mjs` 已改为 `os.tmpdir()` 跨平台临时目录，不再依赖本机 `Z:\siyuan\conf\conf.json`；新增 `hardening-and-bridge.test.mjs`（29 项断言）覆盖路径穿越拦截、multipart 转义、防撞名后缀、`flushSettings`、Gemini/OpenAI/Anthropic Vision 与协议细节、损坏工具参数 `argsError` 拦截以及 `siyuan-bridge.ts`。
 
 ---
 

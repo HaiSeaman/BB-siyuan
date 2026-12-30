@@ -135,7 +135,7 @@ export class HttpMcpClient {
         const result = await this.request("initialize", {
             protocolVersion: PROTOCOL_VERSION,
             capabilities: {},
-            clientInfo: { name: "siyuan-ai-chat", version: "0.1.0" },
+            clientInfo: { name: "siyuan-ai-chat", version: "1.5.0" },
         });
 
         // 握手完要通知一声，官方规范要求

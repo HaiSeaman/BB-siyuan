@@ -23,10 +23,6 @@
     let confirmDeleteId: string | null = null;
     let testing = false;
 
-    function stateOf(id: string): ServerState | undefined {
-        return states.find((s) => s.id === id);
-    }
-
     /**
      * 解析参数：按空格分，但引号里的整体算一个。
      * 否则 `C:\Program Files\x.js` 会被拆坏。
@@ -42,6 +38,7 @@
     }
 
     function startNew(type: McpServerType = "http") {
+        confirmDeleteId = null;
         draft = createServer(
             { name: "", type, url: "", command: type === "stdio" ? "npx" : "", args: [] },
             () => "m" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
@@ -54,6 +51,7 @@
     }
 
     function startEdit(s: McpServer) {
+        confirmDeleteId = null;
         draft = { ...s };
         editingId = s.id;
         headerText = Object.entries(s.headers || {})
@@ -150,27 +148,22 @@
             testing = false;
         }
     }
-
-    function statusDot(s: ServerState | undefined) {
-        if (!s) return "○";
-        if (s.status === "ready") return "●";
-        if (s.status === "error") return "✕";
-        if (s.status === "connecting") return "◌";
-        return "○";
-    }
 </script>
 
 <div class="panel">
-    {#if editingId}
-        <div class="row title-row">
-            <strong>配置服务器</strong>
-            <button class="link" on:click={cancelEdit}>取消</button>
-        </div>
-    {/if}
-
     {#if editingId && draft}
-        <label class="field">
-            <span>类型</span>
+        <div class="detail-head">
+            <button class="back-btn" on:click={cancelEdit}>
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M10 3.5 5.5 8 10 12.5" />
+                </svg>
+                返回列表
+            </button>
+            <span class="detail-title">配置服务器</span>
+        </div>
+
+        <div class="field">
+            <span class="field-label">类型</span>
             <div class="seg">
                 {#each TYPES as t}
                     <button
@@ -183,80 +176,96 @@
                 {/each}
             </div>
             <small>{TYPES.find((t) => t.value === draft?.type)?.hint}</small>
-        </label>
+        </div>
 
         <label class="field">
-            <span>名字（模型会用这个名字区分工具）</span>
-            <input bind:value={draft.name} placeholder="比如：时间、搜索" />
+            <span class="field-label">名称</span>
+            <input bind:value={draft.name} placeholder="例如：时间、搜索" />
         </label>
 
         {#if draft.type === "http" || draft.type === "sse"}
             <label class="field">
-                <span>地址</span>
+                <span class="field-label">地址</span>
                 <input bind:value={draft.url} placeholder="http://127.0.0.1:3000/mcp" />
             </label>
             <label class="field">
-                <span>请求头（一行一个，格式 名称: 值）</span>
+                <span class="field-label">请求头（每行一条：名称: 值）</span>
                 <textarea bind:value={headerText} rows="3" placeholder="Authorization: Bearer xxx"></textarea>
             </label>
         {:else}
             <label class="field">
-                <span>启动命令</span>
+                <span class="field-label">启动命令</span>
                 <input bind:value={draft.command} placeholder="npx" />
             </label>
             <label class="field">
-                <span>参数（用空格分开）</span>
+                <span class="field-label">参数（用空格分隔，含空格请加引号）</span>
                 <input bind:value={argsText} placeholder="-y @modelcontextprotocol/server-time" />
             </label>
             <label class="field">
-                <span>环境变量（一行一个，格式 名称=值）</span>
+                <span class="field-label">环境变量（每行一条：名称=值）</span>
                 <textarea bind:value={envText} rows="3" placeholder="API_KEY=xxx"></textarea>
             </label>
             {#if !canLaunchProcess}
-                <div class="warn">当前环境不能启动本地进程，只能填 HTTP 或 SSE 地址。</div>
+                <div class="warn">当前环境不能启动本地进程，请改用 HTTP 或 SSE 地址。</div>
             {/if}
         {/if}
 
         {#if formError}
             <div class="warn">{formError}</div>
         {/if}
-        <button class="primary" on:click={save}>保存</button>
+        <button class="primary full" on:click={save}>保存</button>
     {:else}
-        <div class="hint-box">
-            插件自己不带任何 MCP 服务器。你需要自己找一个，把地址（或启动命令）粘进来。<br />
-            连上后，它提供的工具会自动交给 AI 使用。
+        <div class="head">
+            <span class="head-title">MCP 服务器（{servers.length}）</span>
+            {#if servers.length}
+                <button class="test-link" on:click={testAll} disabled={testing}>
+                    {testing ? "连接中…" : "测试全部"}
+                </button>
+            {/if}
         </div>
 
         {#if servers.length === 0}
-            <div class="empty">还没有服务器。点下面的按钮添加一个。</div>
-        {/if}
+            <div class="empty">还没有配置服务器。接入后，其工具会自动交给 AI 使用。</div>
+        {:else}
+            <div class="list">
+                {#each servers as s (s.id)}
+                    {@const st = states.find((x) => x.id === s.id)}
+                    <div class="item">
+                        <div class="item-head">
+                            <span class="dot {st?.status || 'idle'}" aria-hidden="true"></span>
+                            <span class="item-name">{s.name}</span>
+                            <span class="item-type">{s.type}</span>
+                            <span class="grow"></span>
+                            <span class="item-state" class:on={s.enabled}>{s.enabled ? "已启用" : "已停用"}</span>
+                        </div>
+                        <div class="item-url">{s.type === "stdio" ? s.command + " " + s.args.join(" ") : s.url}</div>
 
-        {#each servers as s}
-            {@const st = states.find((x) => x.id === s.id)}
-            <div class="item">
-                <div class="item-head">
-                    <span class="dot {st?.status || 'idle'}">{statusDot(st)}</span>
-                    <span class="item-name">{s.name}</span>
-                    <span class="item-type">{s.type}</span>
-                </div>
-                <div class="item-url">{s.type === "stdio" ? s.command + " " + s.args.join(" ") : s.url}</div>
+                        {#if st?.status === "ready" && st.tools.length}
+                            <div class="tools">工具：{st.tools.map((t) => t.name).join("、")}</div>
+                        {:else if st?.status === "error"}
+                            <div class="err">{st.error}</div>
+                        {/if}
 
-
-                {#if st?.status === "ready" && st.tools.length}
-                    <div class="tools">
-                        工具：{st.tools.map((t) => t.name).join("、")}
+                        {#if confirmDeleteId === s.id}
+                            <div class="confirm-bar">
+                                <span>确定删除「{s.name}」？</span>
+                                <div class="confirm-btns">
+                                    <button class="mini" on:click={() => (confirmDeleteId = null)}>取消</button>
+                                    <button class="mini danger-fill" on:click={doDelete}>确认删除</button>
+                                </div>
+                            </div>
+                        {:else}
+                            <div class="item-ops">
+                                <button class="mini" on:click={() => toggle(s)}>{s.enabled ? "停用" : "启用"}</button>
+                                <button class="mini" on:click={() => startEdit(s)}>编辑</button>
+                                <span class="grow"></span>
+                                <button class="mini danger" on:click={() => (confirmDeleteId = s.id)}>删除</button>
+                            </div>
+                        {/if}
                     </div>
-                {:else if st?.status === "error"}
-                    <div class="err">{st.error}</div>
-                {/if}
-
-                <div class="item-ops">
-                    <button class="mini" on:click={() => toggle(s)}>{s.enabled ? "已启用" : "已停用"}</button>
-                    <button class="mini" on:click={() => startEdit(s)}>改</button>
-                    <button class="mini danger" on:click={() => (confirmDeleteId = s.id)}>删</button>
-                </div>
+                {/each}
             </div>
-        {/each}
+        {/if}
 
         <div class="op-row">
             <button class="primary" on:click={() => startNew("http")}>+ 添加 HTTP</button>
@@ -264,275 +273,345 @@
                 <button class="secondary" on:click={() => startNew("stdio")}>+ 添加本地命令</button>
             {/if}
         </div>
-
-        {#if servers.length}
-            <button class="test" on:click={testAll} disabled={testing}>
-                {testing ? "正在连接…" : "测试所有服务器"}
-            </button>
-        {/if}
     {/if}
 </div>
 
-{#if confirmDeleteId}
-    <div class="mask">
-        <div class="dialog">
-            <p>确定删掉「{servers.find((s) => s.id === confirmDeleteId)?.name}」吗？</p>
-            <div class="dialog-btns">
-                <button class="link" on:click={() => (confirmDeleteId = null)}>取消</button>
-                <button class="danger-btn" on:click={doDelete}>删除</button>
-            </div>
-        </div>
-    </div>
-{/if}
-
 <style>
     .panel {
-        padding: 12px;
+        padding: 14px;
         font-size: 13px;
-        color: var(--b3-theme-on-background);
+        color: var(--ai-ink, var(--b3-theme-on-background));
         box-sizing: border-box;
     }
-    .row {
+    .head {
         display: flex;
         align-items: center;
         justify-content: space-between;
-    }
-    .title-row {
+        gap: 8px;
         margin-bottom: 12px;
+    }
+    .head-title {
+        font-size: 13px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+    }
+    .test-link {
+        height: 26px;
+        padding: 0 10px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-sm, 6px);
+        background: transparent;
+        color: var(--ai-accent, var(--b3-theme-primary));
+        font-size: 12px;
+        font-family: inherit;
+        cursor: pointer;
+    }
+    .test-link:hover:not(:disabled) {
+        border-color: var(--ai-accent, var(--b3-theme-primary));
+        background: var(--ai-accent-soft, transparent);
+    }
+    .test-link:disabled {
+        opacity: 0.55;
+        cursor: default;
+    }
+    .detail-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding-bottom: 12px;
+        margin-bottom: 14px;
+        border-bottom: 1px solid var(--ai-line, var(--b3-border-color));
+    }
+    .back-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 28px;
+        padding: 0 8px 0 4px;
+        border: none;
+        border-radius: var(--ai-r-sm, 6px);
+        background: transparent;
+        color: var(--ai-ink, var(--b3-theme-on-background));
+        font-size: 12.5px;
+        font-weight: 600;
+        font-family: inherit;
+        cursor: pointer;
+    }
+    .back-btn:hover {
+        background: var(--ai-soft, var(--b3-theme-surface));
+    }
+    .detail-title {
+        font-size: 12.5px;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+    }
+    .grow {
+        flex: 1;
     }
     .field {
         display: block;
-        margin-bottom: 12px;
+        margin-bottom: 13px;
     }
-    .field > span {
+    .field-label {
         display: block;
-        margin-bottom: 4px;
-        color: var(--b3-theme-on-surface);
+        margin-bottom: 5px;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
         font-size: 12px;
+        font-weight: 500;
     }
     input,
     textarea {
         width: 100%;
         box-sizing: border-box;
-        padding: 6px 8px;
-        border: 1px solid var(--b3-border-color);
-        border-radius: var(--b3-border-radius);
-        background: var(--b3-theme-background);
-        color: var(--b3-theme-on-background);
-        font-size: 13px;
+        padding: 8px 10px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-bg, var(--b3-theme-background));
+        color: var(--ai-ink, var(--b3-theme-on-background));
+        font-size: 12.5px;
         font-family: inherit;
-        line-height: 1.6;
+        line-height: 1.55;
+    }
+    input {
+        height: 34px;
+        padding: 0 10px;
     }
     textarea {
         resize: vertical;
-        font-family: monospace;
+        font-family: var(--ai-mono, ui-monospace, monospace);
         font-size: 12px;
     }
     input:focus,
     textarea:focus {
         outline: none;
-        border-color: var(--b3-theme-primary);
+        border-color: var(--ai-accent, var(--b3-theme-primary));
     }
     small {
         display: block;
-        margin-top: 4px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.75;
-        font-size: 11px;
+        margin-top: 5px;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        opacity: 0.78;
+        font-size: 11.5px;
         line-height: 1.5;
     }
     .seg {
-        display: flex;
-        gap: 4px;
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 2px;
+        padding: 2px;
+        border-radius: var(--ai-r-md, 8px);
+        background: var(--ai-soft, var(--b3-theme-surface));
     }
     .seg button {
-        flex: 1;
-        padding: 6px 0;
-        border: 1px solid var(--b3-border-color);
-        border-radius: var(--b3-border-radius);
+        height: 28px;
+        border: none;
+        border-radius: var(--ai-r-sm, 6px);
         background: transparent;
-        color: var(--b3-theme-on-background);
+        color: var(--ai-muted, var(--b3-theme-on-surface));
         cursor: pointer;
         font-size: 12px;
+        font-family: inherit;
     }
     .seg button.active {
-        background: var(--b3-theme-primary);
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
+        background: var(--ai-bg, var(--b3-theme-background));
+        color: var(--ai-ink, var(--b3-theme-on-background));
+        font-weight: 600;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
     }
     .seg button:disabled {
         opacity: 0.4;
         cursor: default;
     }
     .warn {
-        font-size: 11px;
-        line-height: 1.6;
-        color: var(--b3-theme-error);
         margin-bottom: 10px;
-    }
-    .hint-box {
-        font-size: 11px;
-        line-height: 1.8;
-        color: var(--b3-theme-on-surface);
-        background: var(--b3-theme-surface);
-        padding: 8px 10px;
-        border-radius: var(--b3-border-radius);
-        margin-bottom: 10px;
+        padding: 7px 10px;
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-danger-soft, rgba(210, 60, 60, 0.1));
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--ai-danger, var(--b3-theme-error));
     }
     .empty {
-        font-size: 12px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.7;
-        margin-bottom: 10px;
+        padding: 30px 14px;
+        margin-bottom: 12px;
+        text-align: center;
+        font-size: 12.5px;
+        line-height: 1.6;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        border: 1px dashed var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-md, 8px);
+    }
+    .list {
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-md, 8px);
+        overflow: hidden;
+        margin-bottom: 12px;
     }
     .item {
-        border: 1px solid var(--b3-border-color);
-        border-radius: var(--b3-border-radius);
-        padding: 8px 10px;
-        margin-bottom: 6px;
+        padding: 11px 12px;
+        border-bottom: 1px solid var(--ai-line, var(--b3-border-color));
+        background: var(--ai-bg, var(--b3-theme-background));
+    }
+    .item:last-child {
+        border-bottom: none;
     }
     .item-head {
         display: flex;
         align-items: center;
-        gap: 6px;
-        margin-bottom: 3px;
+        gap: 7px;
+        margin-bottom: 4px;
     }
     .dot {
-        font-size: 11px;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--ai-muted, var(--b3-border-color));
+        opacity: 0.4;
+        flex-shrink: 0;
     }
     .dot.ready {
-        color: var(--b3-theme-primary);
+        background: var(--ai-ok, #1f883d);
+        opacity: 1;
     }
     .dot.error {
-        color: var(--b3-theme-error);
+        background: var(--ai-danger, var(--b3-theme-error));
+        opacity: 1;
+    }
+    .dot.connecting {
+        background: var(--ai-accent, var(--b3-theme-primary));
+        opacity: 0.85;
     }
     .item-name {
         font-size: 13px;
+        font-weight: 600;
     }
     .item-type {
-        font-size: 10px;
-        opacity: 0.6;
-        border: 1px solid var(--b3-border-color);
-        border-radius: 8px;
-        padding: 0 5px;
+        padding: 1px 6px;
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-soft, var(--b3-theme-surface));
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        font-size: 11px;
+        font-family: var(--ai-mono, ui-monospace, monospace);
+    }
+    .item-state {
+        font-size: 11px;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        opacity: 0.7;
+    }
+    .item-state.on {
+        color: var(--ai-ok, #1f883d);
+        opacity: 1;
     }
     .item-url {
-        font-size: 11px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.7;
+        font-size: 11.5px;
+        font-family: var(--ai-mono, ui-monospace, monospace);
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        opacity: 0.78;
         word-break: break-all;
-        margin-bottom: 4px;
+        margin-bottom: 6px;
     }
     .tools {
-        font-size: 11px;
-        line-height: 1.6;
-        color: var(--b3-theme-primary);
-        margin-bottom: 6px;
+        font-size: 11.5px;
+        line-height: 1.55;
+        color: var(--ai-ink, var(--b3-theme-on-background));
+        background: var(--ai-soft, var(--b3-theme-surface));
+        padding: 5px 8px;
+        border-radius: var(--ai-r-sm, 6px);
+        margin-bottom: 8px;
     }
     .err {
-        font-size: 11px;
-        line-height: 1.6;
-        color: var(--b3-theme-error);
-        margin-bottom: 6px;
-        word-break: break-all;
+        font-size: 11.5px;
+        line-height: 1.55;
+        color: var(--ai-danger, var(--b3-theme-error));
+        background: var(--ai-danger-soft, rgba(210, 60, 60, 0.1));
+        padding: 5px 8px;
+        border-radius: var(--ai-r-sm, 6px);
+        margin-bottom: 8px;
+        word-break: break-word;
     }
     .item-ops {
         display: flex;
-        gap: 4px;
+        align-items: center;
+        gap: 6px;
     }
     .mini {
-        padding: 2px 8px;
-        border: 1px solid var(--b3-border-color);
-        border-radius: var(--b3-border-radius);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 26px;
+        padding: 0 9px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-sm, 6px);
         background: transparent;
-        color: var(--b3-theme-on-surface);
+        color: var(--ai-muted, var(--b3-theme-on-surface));
         cursor: pointer;
-        font-size: 11px;
+        font-size: 11.5px;
+        font-family: inherit;
     }
     .mini:hover {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
+        border-color: var(--ai-accent, var(--b3-theme-primary));
+        color: var(--ai-accent, var(--b3-theme-primary));
+    }
+    .mini.danger {
+        border-color: transparent;
     }
     .mini.danger:hover {
-        border-color: var(--b3-theme-error);
-        color: var(--b3-theme-error);
+        border-color: transparent;
+        background: var(--ai-danger-soft, rgba(210, 60, 60, 0.1));
+        color: var(--ai-danger, var(--b3-theme-error));
+    }
+    .mini.danger-fill {
+        border-color: var(--ai-danger, var(--b3-theme-error));
+        background: var(--ai-danger, var(--b3-theme-error));
+        color: #fff;
+    }
+    .confirm-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 8px 10px;
+        border: 1px solid var(--ai-danger, var(--b3-theme-error));
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-danger-soft, rgba(210, 60, 60, 0.1));
+        font-size: 12px;
+    }
+    .confirm-btns {
+        display: flex;
+        gap: 6px;
     }
     .op-row {
         display: flex;
-        gap: 6px;
-        margin-top: 8px;
+        gap: 8px;
     }
     button.primary,
-    button.secondary,
-    button.test {
-        padding: 8px;
-        border-radius: var(--b3-border-radius);
-        cursor: pointer;
-        font-size: 13px;
-        border: none;
-    }
-    button.primary {
-        flex: 1;
-        background: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
-    }
     button.secondary {
         flex: 1;
-        background: transparent;
-        border: 1px solid var(--b3-border-color);
-        color: var(--b3-theme-on-background);
-    }
-    button.test {
-        width: 100%;
-        margin-top: 8px;
-        background: var(--b3-theme-surface);
-        color: var(--b3-theme-on-background);
-        border: 1px solid var(--b3-border-color);
-    }
-    button.test:disabled {
-        opacity: 0.6;
-        cursor: default;
-    }
-    button.link {
-        border: none;
-        background: none;
-        color: var(--b3-theme-primary);
-        cursor: pointer;
-        font-size: 12px;
-        padding: 0;
-    }
-    .mask {
-        position: absolute;
-        inset: 0;
-        background: rgba(0, 0, 0, 0.35);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        z-index: 10;
-    }
-    .dialog {
-        background: var(--b3-theme-background);
-        border-radius: var(--b3-border-radius);
-        padding: 16px;
-        max-width: 280px;
+        height: 36px;
+        border-radius: var(--ai-r-sm, 6px);
         font-size: 13px;
-    }
-    .dialog p {
-        margin: 0 0 14px;
-        line-height: 1.6;
-    }
-    .dialog-btns {
-        display: flex;
-        justify-content: flex-end;
-        gap: 10px;
-    }
-    .danger-btn {
-        padding: 5px 14px;
-        border: none;
-        border-radius: var(--b3-border-radius);
-        background: var(--b3-theme-error);
-        color: #fff;
+        font-weight: 500;
+        font-family: inherit;
         cursor: pointer;
-        font-size: 12px;
+    }
+    button.primary {
+        border: none;
+        background: var(--ai-accent, var(--b3-theme-primary));
+        color: var(--ai-on-accent, var(--b3-theme-on-primary));
+        font-weight: 600;
+    }
+    button.primary:hover {
+        filter: brightness(1.06);
+    }
+    button.primary.full {
+        width: 100%;
+    }
+    button.secondary {
+        background: transparent;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        color: var(--ai-ink, var(--b3-theme-on-background));
+    }
+    button.secondary:hover {
+        background: var(--ai-soft, var(--b3-theme-surface));
     }
 </style>

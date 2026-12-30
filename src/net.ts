@@ -14,6 +14,8 @@ import { bytesToBase64 } from "./image-store";
 export interface ChatMessage {
     role: "system" | "user" | "assistant";
     content: string;
+    /** 可选视觉输入图片（仅 user 消息，base64 不带 data: 前缀） */
+    images?: { mime: string; dataBase64: string }[];
 }
 
 export interface StreamHandlers {
@@ -345,6 +347,10 @@ export async function fetchBinary(
         const headers = new Map<string, string>();
         if (r.contentType) headers.set("content-type", r.contentType);
         const bytes = new TextEncoder().encode(r.text || "");
+        // forwardProxy 按文本回传响应，直接把二进制图片 URL 塞给 TextEncoder 会损毁字节
+        if (r.status >= 200 && r.status < 300 && /^image\//i.test(r.contentType)) {
+            throw new Error("手机端内核转发不支持直接下载二进制图片，请使用浏览器保存或桌面端复制");
+        }
         return {
             ok: r.status >= 200 && r.status < 300,
             status: r.status,
@@ -588,6 +594,8 @@ function streamViaNative(
 ): RequestHandle {
     let settled = false;
     let handle: RequestHandle | null = null;
+    let errorStatus = 0;
+    let errorBody = "";
 
     const stopUnderlying = () => {
         try {
@@ -595,9 +603,7 @@ function streamViaNative(
         } catch {}
     };
 
-    // 兜底超时：另外两条通道都有超时，唯独这条没有 ——
-    // 服务端连上却不发数据时会把界面永远卡在"正在生成"。
-    // 5 分钟远长于正常回答，不会误伤；真卡住时至少能给出提示。
+    // 兜底超时：服务端连上却不发数据时会把界面永远卡在"正在生成"。
     const idleTimer = setTimeout(() => {
         finish("等太久了没有收到任何数据。可能是网络断了，或者服务端卡住。", 0);
     }, 300000);
@@ -605,9 +611,7 @@ function streamViaNative(
     const finish = (err?: string, code?: number) => {
         if (settled) return;
         settled = true;
-        // 无论成败都清掉兜底定时器，否则闭包会多持有 5 分钟
         clearTimeout(idleTimer);
-        // 出错时把底层请求也掐掉，不然它还在后台拉数据
         if (err) stopUnderlying();
         handlers.onEnd(err, code);
     };
@@ -619,19 +623,38 @@ function streamViaNative(
             if (type === "response") {
                 const code = value?.statusCode ?? 0;
                 if (code < 200 || code >= 300) {
-                    finish(`接口返回 ${code}，请检查地址、密钥和模型名`, code);
+                    // 先记下状态码，等响应体收完再收尾，保留服务端报错原文供 errors.ts 识别
+                    errorStatus = code;
                 }
             } else if (type === "data") {
-                // 上层解析抛错时不能让流悬挂，要收尾
+                if (errorStatus) {
+                    if (errorBody.length < 2048) errorBody += String(value).slice(0, 2048 - errorBody.length);
+                    return;
+                }
                 try {
                     handlers.onDelta(String(value));
                 } catch (e: any) {
                     finish(String(e?.message || e));
                 }
             } else if (type === "end") {
-                finish();
+                if (errorStatus) {
+                    const detail = errorBody.trim().slice(0, 400);
+                    finish(
+                        detail
+                            ? `接口返回 ${errorStatus}：${detail}`
+                            : `接口返回 ${errorStatus}，请检查地址、密钥和模型名`,
+                        errorStatus
+                    );
+                } else {
+                    finish();
+                }
             } else if (type === "error") {
-                finish(value?.message || "网络请求失败");
+                if (errorStatus) {
+                    const detail = errorBody.trim().slice(0, 400);
+                    finish(detail ? `接口返回 ${errorStatus}：${detail}` : value?.message || "网络请求失败", errorStatus);
+                } else {
+                    finish(value?.message || "网络请求失败");
+                }
             }
         }
     );
@@ -684,6 +707,8 @@ function streamViaFetch(
                     return;
                 }
             }
+            const tail = decoder.decode();
+            if (tail) handlers.onDelta(tail);
             handlers.onEnd();
         } catch (e: any) {
             if (e?.name === "AbortError") {

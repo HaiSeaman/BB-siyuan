@@ -9,6 +9,7 @@
         isInitialized,
         packModelRef,
         chatApiFor,
+        flushSettings,
         type Settings,
     } from "../settings";
     import { endpointFor, headersFor, bodyFor, ProviderParser } from "../providers";
@@ -22,6 +23,7 @@
     import { McpManager } from "../mcp-connect";
     import type { ServerState } from "../mcp-connect";
     import { makeSpawner } from "../mcp-spawn";
+    import { isWriteLike } from "../mcp-jsonrpc";
     import { runToolLoop } from "../tool-loop";
     import { friendlyError } from "../errors";
     import { isChatModel, isChatModelOf, isImageModel, isImageModelOf, modelKindLabelOf, visibleModels } from "../apis";
@@ -47,7 +49,15 @@
         type RefFile,
         type ImageResult,
     } from "../image";
-    import { saveImage, loadImageDataUrl, deleteImage, imagesFolderHint, openImagesFolder, mimeOfName, mimeOfPath, sniffImageMime } from "../image-store";
+    import { saveImage, loadImageDataUrl, deleteImage, imagesFolderHint, openImagesFolder, mimeOfName, mimeOfPath, sniffImageMime, bytesToBase64 } from "../image-store";
+    import {
+        activeDocInfo,
+        selectedNoteText,
+        readCurrentDocMarkdown,
+        insertIntoCurrentDoc,
+        createDocFromMarkdown,
+        uploadAssetAndInsert,
+    } from "../siyuan-bridge";
     import { splitInlineImages, isHeavyInlineImage } from "../inline-image";
     import {
         OPTIMIZE_SYSTEM,
@@ -177,6 +187,37 @@
     let confirmClearHist: { count: number; imgNote: string; paths: string[] } | null = null;
     /** 正在等回复的那张图（占位用） */
     let imgPickerMenus: "size" | "ratio" | null = null;
+    let tplMenu = false;
+    let quoteMenu = false;
+    let quoteText = "";
+    let quoteLabel = "";
+    let pendingWriteConfirm: { label: string; argsPreview: string; resolve: (allow: boolean) => void } | null = null;
+    let composeEl: HTMLTextAreaElement | null = null;
+
+    const MAX_QUOTE_CHARS = 12000;
+
+    function pruneRefThumbs() {
+        const keep = new Set(collectImagePaths([{ id: "", title: "", updatedAt: 0, messages: messages as any }]));
+        const next: Record<string, string> = {};
+        for (const k of Object.keys(refThumbs)) {
+            if (keep.has(k)) next[k] = refThumbs[k];
+        }
+        refThumbs = next;
+    }
+
+    function onVisibilityChange() {
+        if (typeof document !== "undefined" && document.hidden) flushSettings();
+    }
+
+    function autoGrow(el: HTMLTextAreaElement | null = composeEl) {
+        if (!el) return;
+        el.style.height = "auto";
+        const next = Math.min(180, Math.max(44, el.scrollHeight || 44));
+        el.style.height = next + "px";
+    }
+    $: if (composeEl && input !== undefined) {
+        void tick().then(() => autoGrow(composeEl));
+    }
 
     onMount(() => {
         // 只在 store 还没被初始化过时才写入。
@@ -197,10 +238,22 @@
         // 上次没关掉面板就退出的旧数据：图混在正文里，挂载时也整理一遍，
         // 整理完存一次，下次打开就不用再搬
         void absorbAllInlineImages().then(() => saveCurrentSession());
+        if (typeof document !== "undefined") {
+            document.addEventListener("visibilitychange", onVisibilityChange);
+        }
     });
 
     // 面板被卸载时要把 MCP 子进程收掉，否则会一直挂着
     onDestroy(() => {
+        if (typeof document !== "undefined") {
+            document.removeEventListener("visibilitychange", onVisibilityChange);
+        }
+        flushSettings();
+        if (pendingWriteConfirm) {
+            pendingWriteConfirm.resolve(false);
+            pendingWriteConfirm = null;
+        }
+        refThumbs = {};
         if (mcp) void mcp.closeAll();
         // 生图这一轮要掐掉
         if (genAbort) {
@@ -325,6 +378,7 @@
         copiedIndex = -1;
         void scrollToEnd();
         void hydrateImages();
+        pruneRefThumbs();
         // 老存档里的图是 base64 混在正文里的：打开时整理成卡片，顺手搬盘。
         // 整理完必须再存一次，否则搬盘结果丢了，下次打开又要重搬一遍、
         // 存档里也一直留着那段 base64。
@@ -714,7 +768,8 @@
                 const realMime = sniffImageMime(decoded.bytes, decoded.mime);
                 let relPath = "";
                 try {
-                    const name = imageFileName(new Date(), plan.api, idx, realMime);
+                    const suffix = Math.random().toString(36).slice(2, 6);
+                    const name = imageFileName(new Date(), plan.api, idx, realMime, suffix);
                     const s = await saveImage(pluginName, name, decoded.bytes, realMime);
                     relPath = s.path;
                 } catch (err: any) {
@@ -807,35 +862,41 @@
         const mode = ref ? "edits" : "generations";
         const url = imageEndpoint(runApi.baseURL, mode);
 
-        let headers: Record<string, string>;
-        let body: string | undefined;
-        let rawBody: Uint8Array | undefined;
+        const doRequest = async (omitResponseFormat: boolean) => {
+            let headers: Record<string, string>;
+            let body: string | undefined;
+            let rawBody: Uint8Array | undefined;
 
-        if (ref) {
-            // 图生图：multipart
-            const built = buildMultipart(editParts(opts));
-            rawBody = built.body;
-            headers = { ...imageHeaders(runApi.apiKey) };
-            headers["Content-Type"] = built.contentType;
-            delete headers.Accept;
-        } else {
-            headers = imageHeaders(runApi.apiKey);
-            body = JSON.stringify(imageBody(opts));
+            if (ref) {
+                const built = buildMultipart(editParts(opts));
+                rawBody = built.body;
+                headers = { ...imageHeaders(runApi.apiKey) };
+                headers["Content-Type"] = built.contentType;
+                delete headers.Accept;
+            } else {
+                headers = imageHeaders(runApi.apiKey);
+                const payload = imageBody(opts);
+                if (omitResponseFormat) delete payload.response_format;
+                body = JSON.stringify(payload);
+            }
+
+            const result = await fetchBinary(url, {
+                method: "POST",
+                headers,
+                body,
+                rawBody,
+                timeoutMs: 300000,
+                signal,
+            });
+            const text = await result.text();
+            return { result, text };
+        };
+
+        let { result, text } = await doRequest(false);
+        // 官方 gpt-image-1 等接口不支持 response_format，400 时自动去掉重试一次
+        if (!ref && !result.ok && result.status === 400 && /response_format/i.test(text)) {
+            ({ result, text } = await doRequest(true));
         }
-
-        // 真中止：signal 一路传到三条通道，点「停止」会掐断底层请求，
-        // 而不是像以前那样只是让上层不等了（后台还在跑满 5 分钟）。
-        const result = await fetchBinary(url, {
-            method: "POST",
-            headers,
-            body,
-            rawBody,
-            // 生图慢，给足时间；4K 有时要两三分钟
-            timeoutMs: 300000,
-            signal,
-        });
-
-        const text = await result.text();
         if (!result.ok) {
             // 服务商的报错就在响应体里，尽量原样带出来
             let detail = text;
@@ -1219,12 +1280,34 @@
         return null;
     }
 
-    /**
-     * 复制图片本身到剪贴板。
-     *
-     * 走 navigator.clipboard.write（要 ClipboardItem + Blob），
-     * 电脑上的 Electron 支持；手机上多半不行，那就退回"复制图片地址/提示手动保存"。
-     */
+    /** 把非 PNG 字节真正用 canvas 重编码为 PNG Blob，避免伪造 MIME */
+    async function transcodeToPngBlob(bytes: Uint8Array, mime: string): Promise<Blob | null> {
+        if (typeof document === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) return null;
+        let srcUrl = "";
+        try {
+            srcUrl = URL.createObjectURL(new Blob([bytes as any], { type: mime || "image/png" }));
+            const imgEl = new Image();
+            await new Promise<void>((resolve, reject) => {
+                imgEl.onload = () => resolve();
+                imgEl.onerror = () => reject(new Error("decode failed"));
+                imgEl.src = srcUrl;
+            });
+            const canvas = document.createElement("canvas");
+            canvas.width = imgEl.naturalWidth || imgEl.width;
+            canvas.height = imgEl.naturalHeight || imgEl.height;
+            const ctx = canvas.getContext("2d");
+            if (!ctx || !canvas.width || !canvas.height) return null;
+            ctx.drawImage(imgEl, 0, 0);
+            return await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+        } catch {
+            return null;
+        } finally {
+            if (srcUrl) {
+                try { URL.revokeObjectURL(srcUrl); } catch {}
+            }
+        }
+    }
+
     async function copyImage(img: SessionImage) {
         const got = await fetchImageBlob(img);
         if (!got) {
@@ -1235,21 +1318,128 @@
             const nav: any = navigator;
             if (nav.clipboard?.write && typeof (window as any).ClipboardItem === "function") {
                 const blob = new Blob([got.bytes as any], { type: got.mime });
-                // 有的环境只认 png，两种都试一遍
-                const items: any[] = [new (window as any).ClipboardItem({ [got.mime]: blob })];
                 try {
-                    await nav.clipboard.write(items);
+                    await nav.clipboard.write([new (window as any).ClipboardItem({ [got.mime]: blob })]);
                     statusText = "图片已复制，去笔记里粘贴";
                     return;
                 } catch {
-                    const pngBlob = new Blob([got.bytes as any], { type: "image/png" });
-                    await nav.clipboard.write([new (window as any).ClipboardItem({ "image/png": pngBlob })]);
-                    statusText = "图片已复制，去笔记里粘贴";
-                    return;
+                    const pngBlob = got.mime === "image/png" ? blob : await transcodeToPngBlob(got.bytes, got.mime);
+                    if (pngBlob) {
+                        await nav.clipboard.write([new (window as any).ClipboardItem({ "image/png": pngBlob })]);
+                        statusText = "图片已复制，去笔记里粘贴";
+                        return;
+                    }
                 }
             }
         } catch {}
-        statusText = "这个环境不能把图片放进剪贴板。请点「保存到电脑」，再把文件拖进笔记。";
+        statusText = "这个环境不能把图片放进剪贴板。请点「插入笔记」或「保存到电脑」。";
+    }
+
+    /** 把生成图片直接上传到思源 assets/ 并插入当前笔记 */
+    async function insertImageToDoc(img: SessionImage) {
+        const got = await fetchImageBlob(img);
+        if (!got) {
+            statusText = "这张图找不到了（可能被手动删掉了或网址已过期）";
+            return;
+        }
+        const suffix = Math.random().toString(36).slice(2, 6);
+        const name = imageFileName(new Date(), sizeSlug(img.size || ""), 1, got.mime, suffix);
+        statusText = "正在插入图片到思源笔记…";
+        const r = await uploadAssetAndInsert(got.bytes, name, got.mime, img.prompt || "AI 生成图片");
+        if (!r.ok) {
+            statusText = "插入图片失败：" + r.error;
+            return;
+        }
+        statusText = r.where === "cursor" ? "已插入到当前光标处" : "已追加到当前笔记末尾";
+    }
+
+    /** 把助手回复的 Markdown 插入当前笔记 */
+    async function insertReply(i: number) {
+        const md = messages[i]?.content || "";
+        if (!md.trim()) return;
+        const r = await insertIntoCurrentDoc(md);
+        statusText = r.ok
+            ? r.where === "cursor"
+                ? "已插入到当前光标处"
+                : "已追加到当前笔记末尾"
+            : "插入失败：" + r.error;
+    }
+
+    /** 把助手回复存为思源新文档 */
+    async function saveReplyAsDoc(i: number) {
+        const md = messages[i]?.content || "";
+        if (!md.trim()) return;
+        const prevUser = messages.slice(0, i).reverse().find((m) => m.role === "user")?.content || md;
+        const title = sessionTitle(prevUser).replace(/…$/, "");
+        const r = await createDocFromMarkdown(title, md);
+        statusText = r.ok ? `已存为新笔记「${r.title}」` : "创建笔记失败：" + r.error;
+    }
+
+    /** 显式附带思源选区或当前文档正文 */
+    export function attachContext(text: string, label = "引用内容") {
+        const clean = String(text || "").trim();
+        if (!clean) {
+            statusText = "没有可引用的内容";
+            return;
+        }
+        const truncated = clean.length > MAX_QUOTE_CHARS;
+        quoteText = truncated ? clean.slice(0, MAX_QUOTE_CHARS) : clean;
+        quoteLabel = label;
+        quoteMenu = false;
+        statusText = truncated
+            ? `已引用「${label}」（已截断至 ${MAX_QUOTE_CHARS} 字）`
+            : `已引用「${label}」（约 ${estimateTokens(quoteText)} token）`;
+    }
+
+    function clearQuote() {
+        quoteText = "";
+        quoteLabel = "";
+    }
+
+    function quoteSelection() {
+        quoteMenu = false;
+        const sel = selectedNoteText();
+        if (!sel) {
+            statusText = "先在思源编辑器里选中一段文字";
+            return;
+        }
+        attachContext(sel, "选中文字");
+    }
+
+    async function quoteCurrentDoc() {
+        quoteMenu = false;
+        const info = activeDocInfo();
+        if (!info?.id) {
+            statusText = "当前没有打开的思源文档";
+            return;
+        }
+        statusText = "正在读取当前文档…";
+        const r = await readCurrentDocMarkdown(info.id);
+        if (!r.ok || !r.data) {
+            statusText = "读取当前文档失败：" + (r.error || "文档为空");
+            return;
+        }
+        attachContext(r.data, info.title || "当前文档");
+    }
+
+    function confirmWriteTool(label: string, args: Record<string, unknown>): Promise<boolean> {
+        let preview = "";
+        try {
+            preview = JSON.stringify(args || {}).slice(0, 180);
+        } catch {
+            preview = "";
+        }
+        return new Promise((resolve) => {
+            if (pendingWriteConfirm) pendingWriteConfirm.resolve(false);
+            pendingWriteConfirm = { label, argsPreview: preview, resolve };
+            statusText = `工具「${label}」属于写操作，等待你的确认`;
+        });
+    }
+
+    function resolveWriteConfirm(allow: boolean) {
+        const cur = pendingWriteConfirm;
+        pendingWriteConfirm = null;
+        if (cur) cur.resolve(allow);
     }
 
     /**
@@ -1322,9 +1512,11 @@
         }
     }
 
-    /** 打开抽屉时顺手把模型切换器收掉，避免两层叠在一起 */
+    /** 打开抽屉时顺手把浮层收掉，避免多层叠在一起 */
     function openDrawer(which: typeof drawer) {
         modelPicker = false;
+        imgPickerMenus = null;
+        tplMenu = false;
         confirmClearHist = null;
         drawer = which;
     }
@@ -1384,13 +1576,41 @@
     /** Lute 实例建一次就够，每次新建+整篇重解析会随着内容变长越来越卡 */
     let luteInstance: any = null;
 
-    /** 过滤危险标签与内联事件脚本，防外部 MCP 网页或模型回复里夹带恶意 HTML */
+    /** DOMParser 白名单清洗 HTML，防外部 MCP 网页或模型回复夹带 XSS 脚本 */
     function sanitizeHtml(html: string): string {
-        return String(html || "")
-            .replace(/<\s*(script|iframe|object|embed|style|meta|link|base)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, "")
-            .replace(/<\s*(script|iframe|object|embed|style|meta|link|base)\b[^>]*\/?>/gi, "")
-            .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-            .replace(/(href|src|xlink:href)\s*=\s*(["'])\s*(?:javascript:|vbscript:|data\s*:\s*text\/html)[\s\S]*?\2/gi, '$1=$2#$2');
+        const raw = String(html || "");
+        if (typeof DOMParser === "function") {
+            try {
+                const doc = new DOMParser().parseFromString(raw, "text/html");
+                const dropTags = "script,iframe,object,embed,style,meta,link,base,svg,math,form,input,button,textarea,select";
+                for (const el of Array.from(doc.body.querySelectorAll(dropTags))) el.remove();
+                for (const el of Array.from(doc.body.querySelectorAll("*"))) {
+                    for (const attr of Array.from(el.attributes)) {
+                        const name = attr.name.toLowerCase();
+                        const val = attr.value.trim();
+                        if (name.startsWith("on") || name === "srcdoc" || name === "formaction") {
+                            el.removeAttribute(attr.name);
+                            continue;
+                        }
+                        if (name === "style" && /url\s*\(|expression\s*\(/i.test(val)) {
+                            el.removeAttribute(attr.name);
+                            continue;
+                        }
+                        if (name === "href" || name === "src" || name === "xlink:href") {
+                            if (!/^(https?:|mailto:|data:image\/|assets\/|\/|#)/i.test(val)) {
+                                el.removeAttribute(attr.name);
+                            }
+                        }
+                    }
+                }
+                return doc.body.innerHTML;
+            } catch {}
+        }
+        return raw
+            .replace(/<\s*(script|iframe|object|embed|style|meta|link|base|svg|math|form)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, "")
+            .replace(/<\s*(script|iframe|object|embed|style|meta|link|base|svg|math|form)\b[^>]*\/?>/gi, "")
+            .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+            .replace(/(href|src|xlink:href)\s*=\s*(?:"\s*(?:javascript:|vbscript:|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript:|vbscript:|data\s*:\s*text\/html)[^']*'|[^\s>]*javascript:[^\s>]*)/gi, '$1="#"');
     }
 
     function renderMd(text: string): string {
@@ -1409,6 +1629,7 @@
     }
 
     function stop() {
+        if (pendingWriteConfirm) resolveWriteConfirm(false);
         // abort 会一路回调到 makeChatFn 的 done("已停止")，这里先置状态，收尾时不会卡在「正在生成」
         abortFn?.abort();
         abortFn = null;
@@ -1476,18 +1697,38 @@
     function startTurn(opts: { text: string; templateId: string | null }) {
         if (streaming) return;
 
-        // 历史必须在插入新消息之前算，否则会把刚加的那条也算进去、重复一次
-        const prepared = prepareTurn(opts.text, opts.templateId, historyFor());
+        const outText = quoteText
+            ? `> 以下为引用的思源笔记内容（${quoteLabel || "引用"}）：\n\n${quoteText}\n\n---\n\n${opts.text || "请处理以上内容。"}`
+            : opts.text;
+
+        const prepared = prepareTurn(outText, opts.templateId, historyFor());
         if (!prepared) return;
 
+        const visionRef = refFile;
+        if (visionRef && prepared.plan.messages.length) {
+            const last = prepared.plan.messages[prepared.plan.messages.length - 1];
+            if (last.role === "user") {
+                last.images = [{ mime: visionRef.mime, dataBase64: bytesToBase64(visionRef.data) }];
+            }
+        }
+
         const userIndex = messages.length;
-        // 界面上只显示用户自己打的那句，下面挂一个空的回答占位
+        // 界面保留用户简短原话与引用/参考图标签，避免历史里堆大段文档或 base64
+        const displayContent = quoteText
+            ? `[引用：${quoteLabel || "笔记"}]\n${opts.text || "（按引用内容生成）"}`
+            : opts.text || "（按模板生成）";
         messages = [
             ...messages,
-            { role: "user", content: opts.text || "（按模板生成）", reasoning: "" },
+            { role: "user", content: displayContent, reasoning: "", refName: visionRef?.name },
             { role: "assistant", content: "", reasoning: "" },
         ];
         input = "";
+        quoteText = "";
+        quoteLabel = "";
+        if (visionRef) {
+            refFile = null;
+            refError = "";
+        }
 
         runTurn({ userIndex, plan: prepared.plan });
     }
@@ -1522,7 +1763,14 @@
             signal: turnAbort.signal,
             execTool: async (name, args) => {
                 if (!mcp) throw new Error("MCP 没有初始化");
-                statusText = "正在调用工具：" + toolDisplayName(name, mcpServers, mcp.getBindings());
+                const bindings = mcp.getBindings();
+                const display = toolDisplayName(name, mcpServers, bindings);
+                const origName = bindings.find((b) => b.exposed === name)?.original || name;
+                if (isWriteLike(origName)) {
+                    const allowed = await confirmWriteTool(display, args || {});
+                    if (!allowed) throw new Error("用户拒绝执行写操作工具：" + display);
+                }
+                statusText = "正在调用工具：" + display;
                 const out = await mcp.callTool(name, args);
                 statusText = "";
                 return out;
@@ -1671,12 +1919,13 @@
     /** 点「发送」：按当前模式分流 */
     function send() {
         if (busyAny) return;
-        // 输入框里的软键盘还开着时点发送，先把选择器收掉，别挡着结果
         modelPicker = false;
         imgPickerMenus = null;
+        tplMenu = false;
+        quoteMenu = false;
         const text = input.trim();
 
-        if (!text) {
+        if (!text && !quoteText && !(refFile && !imageMode)) {
             statusText = imageMode
                 ? "写点你想要画什么"
                 : activeTemplateId
@@ -1699,6 +1948,7 @@
      * 绑定之后，这个框里每一条消息都会自动带上这套规则去问模型。
      */
     function bindTemplate(id: string) {
+        tplMenu = false;
         if (busyAny) {
             statusText = "正在生成，等这一轮结束再换模板";
             return;
@@ -1849,6 +2099,9 @@
         copiedIndex = -1;
         refFile = null;
         refError = "";
+        quoteText = "";
+        quoteLabel = "";
+        pruneRefThumbs();
     }
 
     /** 取消当前绑定的模板，回到没规则的自由对话 */
@@ -1864,13 +2117,17 @@
         }, 3000);
     }
 
-    /** 供右键菜单调用：只套用模板，不带任何素材 */
-    export function runTemplate(id: string) {
+    /** 供右键菜单调用：套用模板，并可选把选中的笔记文字作为引用带入 */
+    export function runTemplate(id: string, selectedText = "") {
         const tpl = findTemplate(templates, id);
         if (!tpl) return;
 
         bindTemplate(id);
-        statusText = `已套用「${tpl.name}」，写要求后按 Ctrl+Enter 发送`;
+        if (selectedText && selectedText.trim()) {
+            attachContext(selectedText, "选中文字");
+        } else {
+            statusText = `已套用「${tpl.name}」，写要求后按 Ctrl+Enter 发送`;
+        }
     }
 
     function onTemplatesChanged(list: PromptTemplate[]) {
@@ -1881,8 +2138,18 @@
     }
 
     function onKeydown(e: KeyboardEvent) {
-        // Esc：先收掉生图的两个下拉，再收掉模型切换器
+        // Esc：依次收掉浮层和抽屉
         if (e.key === "Escape") {
+            if (quoteMenu) {
+                quoteMenu = false;
+                e.preventDefault();
+                return;
+            }
+            if (tplMenu) {
+                tplMenu = false;
+                e.preventDefault();
+                return;
+            }
             if (imgPickerMenus) {
                 imgPickerMenus = null;
                 e.preventDefault();
@@ -1891,6 +2158,14 @@
             if (modelPicker) {
                 modelPicker = false;
                 e.preventDefault();
+                return;
+            }
+            if (drawer) {
+                const tag = (document.activeElement?.tagName || "").toUpperCase();
+                if (tag !== "INPUT" && tag !== "TEXTAREA") {
+                    drawer = null;
+                    e.preventDefault();
+                }
             }
             return;
         }
@@ -1907,12 +2182,18 @@
         send();
     }
 
-    /** 点面板空白处把生图的下拉收掉（和模型切换器的行为保持一致） */
+    /** 点面板空白处把生图下拉与模板菜单收掉 */
     function closeImgMenus(e: MouseEvent) {
-        if (!imgPickerMenus) return;
         const t = e.target as HTMLElement | null;
-        if (t?.closest?.(".menu-anchor")) return;
-        imgPickerMenus = null;
+        if (imgPickerMenus && !t?.closest?.(".menu-anchor")) {
+            imgPickerMenus = null;
+        }
+        if (tplMenu && !t?.closest?.(".tpl-anchor")) {
+            tplMenu = false;
+        }
+        if (quoteMenu && !t?.closest?.(".quote-anchor")) {
+            quoteMenu = false;
+        }
     }
 
     /**
@@ -1945,7 +2226,8 @@
                         // 必须带下标：同一条消息里常有多张图，
                         // 全传 1 会让它们在同一秒内撞名，后一张覆盖前一张（丢图）。
                         // 尺寸位传 "msg" 是为了让搬盘来的图与生图目录里的图一眼分得开。
-                        const name = imageFileName(new Date(), "msg", imgIdx, realMime);
+                        const suffix = Math.random().toString(36).slice(2, 6);
+                        const name = imageFileName(new Date(), "msg", imgIdx, realMime, suffix);
                         const s = await saveImage(pluginName, name, decoded.bytes, realMime);
                         path = s.path;
                     }
@@ -1986,129 +2268,142 @@
 <svelte:window on:keydown={onKeydown} on:click={closeImgMenus} />
 
 <div class="panel">
-    <!-- 顶栏：品牌 / 模型 / 历史 / 管理 / 设置 -->
+    <!-- 顶栏：模型切换 / 新对话 / 历史 / 管理 / 设置（保持 40px 与 picker-layer 对齐） -->
     <div class="topbar">
-        <span class="brand">AI 生成</span>
         <button
             class="model-btn"
             class:open={modelPicker}
             class:img={imageMode}
-            on:click|stopPropagation={() => (modelPicker = !modelPicker)}
+            on:click|stopPropagation={() => { imgPickerMenus = null; tplMenu = false; modelPicker = !modelPicker; }}
             title="切换 API 和模型"
         >
             <span class="dot-api" class:draw={imageMode}></span>
-            <span class="mb-text">{api.name || "未命名"} · {api.model || "未选模型"}</span>
-            <span class="caret">▾</span>
+            <span class="mb-text">
+                <span class="mb-api">{api.name || "未命名"}</span><span class="mb-sep"> · </span><span class="mb-model">{api.model || "未选模型"}</span>
+            </span>
+            <svg class="caret-svg" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+            </svg>
         </button>
         <span class="grow"></span>
-        {#if isMobile}
-            <button class="icon-btn" on:click={pinToSidebar} title="显示在侧栏">显示在侧栏</button>
-        {/if}
-        <button class="icon-btn" on:click={newChat} title="开始一个新对话（保留当前提示词）">新对话</button>
-        <button class="icon-btn" on:click={() => openDrawer(drawer === "history" ? null : "history")}>
-            历史{#if sessions.length}<span class="pill-num">{sessions.length}</span>{/if}
-        </button>
-        <button class="icon-btn" on:click={() => openDrawer("templates")}>管理</button>
-        <button class="icon-btn gear" on:click={() => openDrawer("settings")} title="设置">⚙</button>
+        <div class="top-actions">
+            {#if isMobile}
+                <button class="icon-btn" on:click={pinToSidebar} title="显示在侧栏">侧栏</button>
+            {/if}
+            <button class="icon-btn" on:click={newChat} title="开始一个新对话（保留当前提示词）">新对话</button>
+            <button class="icon-btn" on:click={() => openDrawer(drawer === "history" ? null : "history")} title="历史对话">
+                历史{#if sessions.length}<span class="pill-num">{sessions.length}</span>{/if}
+            </button>
+            <button class="icon-btn" on:click={() => openDrawer("templates")} title="提示词模板管理">管理</button>
+            <button class="icon-btn gear" on:click={() => openDrawer("settings")} title="设置" aria-label="设置">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+                </svg>
+            </button>
+        </div>
     </div>
 
     <!-- 模型切换：桌面是顶栏下拉，手机是从底部弹出 -->
     {#if modelPicker}
         <!--
           遮罩和菜单都放在 .picker-layer 里。
-          .picker-layer 只覆盖「顶栏以下、输入区以上」这一块，
-          所以就算哪天定位祖先又出问题，遮罩也绝不会盖住顶栏和发送按钮，
-          不会出现「所有按键都点不动」这种整片失效。
+          .picker-layer 只覆盖「顶栏以下」这一块，
+          绝不会盖住顶栏按钮。
         -->
         <div class="picker-layer">
             <button class="picker-mask" on:click={() => (modelPicker = false)} aria-label="关闭"></button>
             <div class="picker" class:sheet={isMobile}>
-            {#if isMobile}<div class="sheet-bar"></div>{/if}
-            <div class="picker-title">切换模型</div>
-            {#each cfg.apis as a}
-                <div class="api-group">
-                    <div class="api-name">
-                        <span class="dot" class:ok={a.id === cfg.activeApiId}></span>
-                        {a.name || "未命名"}
-                        <em>{visibleModels(a).length} / {a.models.length} 个已勾选</em>
+                {#if isMobile}<div class="sheet-bar"></div>{/if}
+                <div class="picker-title">切换模型</div>
+                {#each cfg.apis as a}
+                    <div class="api-group">
+                        <div class="api-name">
+                            <span class="dot" class:ok={a.id === cfg.activeApiId}></span>
+                            <span class="api-label">{a.name || "未命名"}</span>
+                            <em>{visibleModels(a).length} / {a.models.length} 个已勾选</em>
+                        </div>
+                        {#if a.models.length === 0}
+                            <div class="api-empty">还没填模型（去设置里添加）</div>
+                        {:else if visibleModels(a).length === 0}
+                            <div class="api-empty">还没勾选模型（去设置里勾选）</div>
+                        {/if}
+                        {#each visibleModels(a) as m}
+                            {@const kind = modelKindLabelOf(m, manualImage)}
+                            <button
+                                class="model-row"
+                                class:active={a.id === cfg.activeApiId && a.model === m}
+                                class:img={kind === "画图"}
+                                class:bad={kind === "不能聊天"}
+                                on:click={() => chooseModel(a.id, m)}
+                            >
+                                <span class="m-name">{m}</span>
+                                {#if kind}<span class="m-kind" class:img={kind === "画图"}>{kind}</span>{/if}
+                                <span class="m-check" aria-hidden="true">
+                                    {#if a.id === cfg.activeApiId && a.model === m}
+                                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5 6.5 11.5l6-7" /></svg>
+                                    {/if}
+                                </span>
+                            </button>
+                        {/each}
                     </div>
-                    {#if a.models.length === 0}
-                        <div class="api-empty">还没填模型（去设置里加）</div>
-                    {:else if visibleModels(a).length === 0}
-                        <div class="api-empty">还没勾选模型（去设置里勾一下）</div>
-                    {/if}
-                    {#each visibleModels(a) as m}
-                        {@const kind = modelKindLabelOf(m, manualImage)}
-                        <button
-                            class="model-row"
-                            class:active={a.id === cfg.activeApiId && a.model === m}
-                            class:img={kind === "画图"}
-                            class:bad={kind === "不能聊天"}
-                            on:click={() => chooseModel(a.id, m)}
-                        >
-                            <span class="m-name">{m}</span>
-                            {#if kind}<span class="m-kind" class:img={kind === "画图"}>{kind}</span>{/if}
-                            <span class="m-check">{a.id === cfg.activeApiId && a.model === m ? "✓" : ""}</span>
-                        </button>
-                    {/each}
-                </div>
-            {/each}
-            <button class="picker-foot" on:click={() => openDrawer("settings")}>
-                管理 API 与模型 →
-            </button>
+                {/each}
+                <button class="picker-foot" on:click={() => openDrawer("settings")}>
+                    管理 API 与模型
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" /></svg>
+                </button>
             </div>
         </div>
     {/if}
 
-    <!-- 生图模式提示条 -->
+    <!-- 生图模式轻提示条 -->
     {#if imageMode}
         <div class="img-banner">
             <span class="ib-tag">生图</span>
-            <span>描述你想要的画面；点「优化」可以把你写的话润色成中文提示词</span>
+            <span class="ib-text">描述画面内容；点「优化」可把中文描述润色成提示词</span>
         </div>
-    {/if}
-
-    <!-- 提示词：生图模式下藏起来（图片模型不吃系统提示，留着只会点错） -->
-    {#if !imageMode}
-        <div class="tpl-bar">
-            <span class="tpl-label">提示词</span>
-            <div class="tpl-list">
-                {#each templates as t}
-                    <button
-                        class="tpl"
-                        class:active={activeTemplateId === t.id}
-                        on:click={() => bindTemplate(t.id)}
-                        title={t.content.slice(0, 120)}
-                    >{t.name}</button>
-                {/each}
-                <button class="tpl add" on:click={() => openDrawer("templates")} title="新建或管理模板">+</button>
-            </div>
-        </div>
-
-        <!-- MCP：常驻一行状态条。生图模式下也藏起来，图片模型不会调工具 -->
-        <button class="mcp-bar" class:warn={mcpWarn} class:off={mcpOff} on:click={() => openDrawer("mcp")}>
-            <span class="dot" class:ok={!mcpWarn && !mcpOff} class:err={mcpWarn}></span>
-            <span class="mcp-text">{mcpSummary}</span>
-            <span class="grow"></span>
-            <span class="chev">›</span>
-        </button>
     {/if}
 
     {#if channelNote}
         <div class="warn-note" class:info={channelKind === "kernel"}>{channelNote}</div>
     {/if}
 
-    <!-- 对话区 + 抽屉 -->
+    <!-- 对话区 -->
     <div class="stage">
         <div class="msgs" bind:this={scroller}>
             {#if messages.length === 0}
                 <div class="empty">
-                    {#if activeTemplate}
-                        <p>模板「{activeTemplate.name}」已套用。</p>
-                        <p>在下面写内容，{isMobile ? "点「发送」" : "按 Ctrl+Enter 发送"}。</p>
+                    <div class="empty-mark" aria-hidden="true">
+                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9L12 3z" />
+                            <path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z" />
+                        </svg>
+                    </div>
+                    {#if imageMode}
+                        <div class="empty-title">生图模式</div>
+                        <p class="empty-sub">在下方描述想要的画面，或上传一张参考图进行图生图。</p>
+                    {:else if activeTemplate}
+                        <div class="empty-title">{activeTemplate.name}</div>
+                        <p class="empty-sub">已套用此提示词模板，写下内容即可开始。</p>
+                        <div class="empty-actions">
+                            <button class="empty-btn" on:click|stopPropagation={() => (tplMenu = true)}>切换模板</button>
+                            <button class="empty-btn" on:click={() => openDrawer("templates")}>管理模板</button>
+                        </div>
                     {:else}
-                        <p>① 点上面任意一个提示词套用规则</p>
-                        <p>② 在下面写内容，{isMobile ? "点「发送」" : "按 Ctrl+Enter 发送"}</p>
+                        <div class="empty-title">AI 生成</div>
+                        <p class="empty-sub">直接提问，或先点选一个提示词模板套用规则。</p>
+                        {#if templates.length}
+                            <div class="empty-tpls">
+                                {#each templates.slice(0, 6) as t}
+                                    <button class="empty-tpl" on:click={() => bindTemplate(t.id)} title={t.content.slice(0, 120)}>{t.name}</button>
+                                {/each}
+                                <button class="empty-tpl ghost" on:click={() => openDrawer("templates")}>管理模板</button>
+                            </div>
+                        {:else}
+                            <div class="empty-actions">
+                                <button class="empty-btn" on:click={() => openDrawer("templates")}>新建提示词模板</button>
+                            </div>
+                        {/if}
                     {/if}
                 </div>
             {/if}
@@ -2125,7 +2420,6 @@
                         {/if}
                         {#if m.role === "assistant"}
                             {#if m.images?.length}
-                                <!-- 生成的图片：一张卡片带复制 / 保存 -->
                                 {#each m.images as img, gi}
                                     <div class="img-card">
                                         {#if imgSrcMap[img.path || img.url || img.mem || ""]}
@@ -2143,7 +2437,7 @@
                                                     <span class="tiny">这张图没有可用的本地文件或网址</span>
                                                 {/if}
                                                 {#if img.path}
-                                                    <div style="margin-top:6px">
+                                                    <div class="retry-wrap">
                                                         <button class="retry-img" on:click={() => retryImage(img.path)}>重试</button>
                                                     </div>
                                                 {/if}
@@ -2156,11 +2450,12 @@
                                             <div class="img-meta">
                                                 {#if img.size}{img.size}{/if}
                                                 {#if img.path} · 已存到 images/{/if}
-                                                {#if img.url && !img.path} · 服务商给的网址{/if}
+                                                {#if img.url && !img.path} · 服务商网址{/if}
                                             </div>
                                             <div class="img-actions">
                                                 <button on:click={() => copyImage(img)}>复制图片</button>
-                                                <button class="primary2" on:click={() => saveImageToDisk(img)}>保存到电脑</button>
+                                                <button on:click={() => insertImageToDoc(img)}>插入笔记</button>
+                                                <button class="img-save" on:click={() => saveImageToDisk(img)}>保存到电脑</button>
                                             </div>
                                         </div>
                                     </div>
@@ -2168,16 +2463,19 @@
                             {/if}
                             {#if m.content}
                                 {#if streaming && i === messages.length - 1}
-                                    <!-- 生成中先用纯文本：每来一小段就整篇重解析 Markdown 会越来越卡 -->
                                     <div class="md streaming-text">{m.content}</div>
                                 {:else}
                                     <div class="md">{@html renderMd(m.content)}</div>
                                 {/if}
                             {/if}
                             {#if m.content && !streaming && !m.images?.length}
-                                <button class="copy" on:click={() => copyOne(i)}>
-                                    {copiedIndex === i ? "已复制" : "复制"}
-                                </button>
+                                <div class="ai-actions">
+                                    <button class="copy" on:click={() => copyOne(i)}>
+                                        {copiedIndex === i ? "已复制" : "复制"}
+                                    </button>
+                                    <button class="copy" on:click={() => insertReply(i)} title="插入到当前思源笔记光标处或末尾">插入笔记</button>
+                                    <button class="copy" on:click={() => saveReplyAsDoc(i)} title="新建一篇思源文档保存此回复">存为新笔记</button>
+                                </div>
                             {/if}
                         {:else}
                             {#if m.refName}
@@ -2202,211 +2500,345 @@
             {#if streaming}
                 <div class="typing">正在生成<span class="dots">…</span></div>
             {:else if generating}
-                <div class="typing">正在画图，4K 可能要等一两分钟<span class="dots">…</span></div>
+                <div class="typing">正在画图，4K 可能需要一两分钟<span class="dots">…</span></div>
             {/if}
         </div>
-
-        <!-- 抽屉：从右侧滑出，不遮掉整块对话 -->
-        {#if drawer}
-            <button class="drawer-mask" on:click={() => (drawer = null)} aria-label="关闭抽屉"></button>
-            <div class="drawer">
-                <div class="drawer-head">
-                    <span>{drawerTitle}</span>
-                    <button class="x" on:click={() => (drawer = null)} title="关闭">×</button>
-                </div>
-                <div class="drawer-body">
-                    {#if drawer === "settings"}
-                        <SettingsPanel {persist} busy={busyAny} />
-                    {:else if drawer === "templates"}
-                        <TemplateManager {templates} onChange={onTemplatesChanged} />
-                    {:else if drawer === "mcp"}
-                        <McpSettings
-                            servers={mcpServers}
-                            states={mcpStates}
-                            {canLaunchProcess}
-                            onChange={onMcpChanged}
-                            onTest={connectMcp}
-                        />
-                    {:else if drawer === "history"}
-                        <div class="hist-list">
-                            <button class="new-chat" on:click={() => { newChat(); drawer = null; }}>+ 新对话</button>
-                            {#if sessions.length}
-                                {#if confirmClearHist}
-                                    <div class="confirm-hist">
-                                        <span>清空全部 {confirmClearHist.count} 个历史对话{confirmClearHist.imgNote}？删掉就找不回来了。</span>
-                                        <div class="confirm-hist-btns">
-                                            <button class="confirm-hist-no" on:click={cancelClearHist}>取消</button>
-                                            <button class="confirm-hist-yes" on:click={confirmDoClearHist}>确认清空</button>
-                                        </div>
-                                    </div>
-                                {:else}
-                                    <button class="clear-hist" on:click={clearAllSessions}>
-                                        清空全部历史（{sessions.length} 个）
-                                    </button>
-                                {/if}
-                            {/if}
-                            {#if sessions.length === 0}
-                                <div class="hist-empty">还没有历史对话。聊过一次就会自动存下来。</div>
-                            {:else}
-                                {#each sessions as s}
-                                    <div class="hist-item" class:current={s.id === currentSessionId}>
-                                        <button class="hist-main" on:click={() => { openSession(s.id); drawer = null; }}>
-                                            <span class="hist-title">{s.title}</span>
-                                            <span class="hist-meta">{s.messages.length} 条</span>
-                                        </button>
-                                        <button class="hist-del" on:click={() => deleteSession(s.id)} title="删除">×</button>
-                                    </div>
-                                {/each}
-                            {/if}
-                        </div>
-                    {/if}
-                </div>
-            </div>
-        {/if}
     </div>
+
+    {#if pendingWriteConfirm}
+        <div class="write-confirm">
+            <div class="wc-text">
+                <strong>确认执行写操作工具：</strong>{pendingWriteConfirm.label}
+                {#if pendingWriteConfirm.argsPreview}
+                    <div class="wc-args">{pendingWriteConfirm.argsPreview}</div>
+                {/if}
+            </div>
+            <div class="wc-btns">
+                <button class="wc-no" on:click={() => resolveWriteConfirm(false)}>拒绝</button>
+                <button class="wc-yes" on:click={() => resolveWriteConfirm(true)}>允许一次</button>
+            </div>
+        </div>
+    {/if}
 
     {#if statusText}
         <div class="status">{statusText}</div>
     {/if}
 
-    <!-- 输入区上方：左边是思考档位，右边是生图的 4 个按钮（一直在，不分模式） -->
-    <div class="ctrl-bar" class:img={imageMode}>
-        <!-- 左：思考档位 + 退出模板 -->
-        {#if canThink}
-            <button class="pill" on:click={() => cycleThinking()}>思考：{levelLabels[cfg.thinking]}<span class="caret">▾</span></button>
-        {:else}
-            <span class="pill disabled">该模型不支持思考</span>
-        {/if}
-        {#if activeTemplate}
-            <button class="unbind" on:click={unbindTemplate} title="取消当前提示词规则">退出「{activeTemplate.name}」</button>
-        {/if}
-
-        <span class="grow"></span>
-
-        <!-- 右：图片 / 上传 / 大小 / 尺寸 / 优化，模式开关放在最末 -->
-        <!-- 图片：打开自动保存图片的文件夹 -->
-        <button
-            class="pill folder"
-            on:click={() => void openFolder()}
-            title="打开自动保存图片的文件夹"
-        >图片</button>
-
-        <!-- 上传 -->
-        <button
-            class="pill upload"
-            class:on={!!refFile}
-            on:click={pickReference}
-            title="选一张本地图片当参考图（图生图）"
-            disabled={busyAny}
-        >{refFile ? "换图" : "上传"}</button>
-
-        <!-- 大小 -->
-        <div class="menu-anchor">
-            <button
-                class="pill"
-                class:on={imgPickerMenus === "size"}
-                on:click={(e) => { e.stopPropagation(); imgPickerMenus = imgPickerMenus === "size" ? null : "size"; }}
-                title="图片大小（长边像素）"
-                disabled={busyAny}
-            >{imageSize} <span class="caret">▾</span></button>
-            {#if imgPickerMenus === "size"}
-                <div class="menu">
-                    <div class="menu-title">图片大小（长边）</div>
-                    {#each SIZES as s}
-                        <button class="menu-item" class:active={imageSize === s} on:click={() => { pickSize(s); imgPickerMenus = null; }}>
-                            {s}
-                            <span class="px">长边 {longEdgeOf(s)}</span>
-                        </button>
-                    {/each}
-                    <div class="menu-foot">
-                        换算后：<b>{sizePlan.label}</b><br />
-                        只认固定尺寸的模型会自动换成最接近的官方尺寸。
-                    </div>
-                </div>
-            {/if}
-        </div>
-
-        <!-- 尺寸（比例） -->
-        <div class="menu-anchor">
-            <button
-                class="pill"
-                class:on={imgPickerMenus === "ratio"}
-                on:click={(e) => { e.stopPropagation(); imgPickerMenus = imgPickerMenus === "ratio" ? null : "ratio"; }}
-                title="图片比例"
-                disabled={busyAny}
-            >{imageRatio} <span class="caret">▾</span></button>
-            {#if imgPickerMenus === "ratio"}
-                <div class="menu ratio-menu">
-                    <div class="menu-title">图片比例</div>
-                    <div class="ratio-grid">
-                        {#each RATIOS as r}
-                            <button
-                                class="menu-item"
-                                class:active={imageRatio === r}
-                                on:click={() => { pickRatio(r); imgPickerMenus = null; }}
-                            >
-                                <span class="ratio-icon" style={`width:${ratioIcon(r).w}px;height:${ratioIcon(r).h}px`}></span>
-                                {r}
-                            </button>
-                        {/each}
-                    </div>
-                    <div class="menu-foot">当前：<b>{imageSize} · {imageRatio} → {sizePlan.label}</b></div>
-                </div>
-            {/if}
-        </div>
-
-        <!-- 优化 -->
-        <button class="pill opt" on:click={() => void optimizePrompt()} disabled={busyAny} title="用聊天模型把你写的话改写成中文提示词">
-            {optimizing ? "优化中…" : "优化"}
+    <!-- MCP 轻状态行：仅对话模式，贴近底部减少顶部压迫感 -->
+    {#if !imageMode}
+        <button class="mcp-bar" class:warn={mcpWarn} class:off={mcpOff} on:click={() => openDrawer("mcp")}>
+            <span class="dot" class:ok={!mcpWarn && !mcpOff} class:err={mcpWarn}></span>
+            <span class="mcp-text">{mcpSummary}</span>
+            <span class="grow"></span>
+            <svg class="chev-svg" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6 3.5 10.5 8 6 12.5" />
+            </svg>
         </button>
-
-        <!-- 模式开关：一句话切过去，切过去之后按钮还是这一排 -->
-        {#if imageMode}
-            <button class="pill mode" on:click={() => switchMode("chat")} title="切回聊天模型" disabled={busyAny}>
-                💬 对话
-            </button>
-        {:else}
-            <button class="pill mode" on:click={() => switchMode("image")} title="切到画图模型" disabled={busyAny}>
-                🎨 生图
-            </button>
-        {/if}
-
-        <!-- 实际会出多大的图：一直显示，被官方尺寸表改过就用橙色强调 -->
-        {#if sizePlan.adjusted}
-            <span class="px-hint warn-size" title={sizePlan.note}>实际 {sizePlan.label}（已换）</span>
-        {:else}
-            <span class="px-hint">{sizePlan.label}</span>
-        {/if}
-    </div>
-
-    <!-- 参考图预览：选了图才出现 -->
-    {#if imageMode && (refFile || refError)}
-        <div class="ref-bar">
-            {#if refFile}
-                <span class="ref-name" title={refFile.name}>参考图：{refFile.name}</span>
-                <button class="ref-x" on:click={clearReference} title="去掉参考图">×</button>
-            {:else}
-                <span class="ref-err">{refError}</span>
-            {/if}
-        </div>
     {/if}
 
-    <!-- 输入区 -->
-    <div class="compose" class:mobile={isMobile}>
-        <textarea
-            id="compose-input"
-            bind:value={input}
-            placeholder={imageMode ? "描述你想要的画面…" : "写内容或要求…"}
-            rows="3"
-            enterkeyhint={isMobile ? "send" : undefined}
-            disabled={streaming || generating}
-        ></textarea>
-        {#if streaming || generating}
-            <button class="danger" on:click={stopAll}>停止</button>
-        {:else}
-            <button class="primary" on:click={send}>{imageMode ? "生成" : "发送"}</button>
-        {/if}
+    <!-- 底部输入舱：模式分段 + 唯一模板出口 / 图库入口 + 一体化输入区 -->
+    <div class="composer-dock" class:img={imageMode}>
+        <div class="ctrl-bar" class:img={imageMode}>
+            <div class="mode-seg" role="tablist" aria-label="工作模式">
+                <button
+                    class="mode-tab"
+                    class:active={!imageMode}
+                    role="tab"
+                    aria-selected={!imageMode}
+                    disabled={busyAny}
+                    on:click={() => switchMode("chat")}
+                >对话</button>
+                <button
+                    class="mode-tab"
+                    class:active={imageMode}
+                    role="tab"
+                    aria-selected={imageMode}
+                    disabled={busyAny}
+                    on:click={() => switchMode("image")}
+                >生图</button>
+            </div>
+
+            {#if !imageMode}
+                <div class="tpl-anchor">
+                    {#if activeTemplate}
+                        <span class="tpl-active">
+                            <button
+                                class="tpl-trigger"
+                                on:click|stopPropagation={() => { imgPickerMenus = null; modelPicker = false; tplMenu = !tplMenu; }}
+                                title="切换提示词模板"
+                            >
+                                <span class="tpl-trigger-text">{activeTemplate.name}</span>
+                            </button>
+                            <button class="tpl-clear" on:click={unbindTemplate} title="退出当前模板" aria-label="退出模板">
+                                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
+                            </button>
+                        </span>
+                    {:else}
+                        <button
+                            class="pill tpl-btn"
+                            class:on={tplMenu}
+                            on:click|stopPropagation={() => { imgPickerMenus = null; modelPicker = false; tplMenu = !tplMenu; }}
+                            title="套用提示词模板"
+                        >
+                            模板
+                            <svg class="caret-svg" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5" /></svg>
+                        </button>
+                    {/if}
+                    {#if tplMenu}
+                        <div class="menu tpl-menu">
+                            <div class="menu-title">提示词模板</div>
+                            {#if templates.length === 0}
+                                <div class="menu-empty">还没有模板</div>
+                            {/if}
+                            {#each templates as t}
+                                <button
+                                    class="menu-item"
+                                    class:active={activeTemplateId === t.id}
+                                    on:click={() => bindTemplate(t.id)}
+                                    title={t.content.slice(0, 120)}
+                                >
+                                    <span class="menu-label">{t.name}</span>
+                                    {#if activeTemplateId === t.id}
+                                        <span class="m-check" aria-hidden="true">✓</span>
+                                    {/if}
+                                </button>
+                            {/each}
+                            <button class="menu-foot-btn" on:click={() => openDrawer("templates")}>管理模板</button>
+                        </div>
+                    {/if}
+                </div>
+            {/if}
+
+            <span class="grow"></span>
+
+            {#if imageMode}
+                <button
+                    class="pill folder"
+                    on:click={() => void openFolder()}
+                    title="打开自动保存图片的文件夹"
+                >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
+                    </svg>
+                    图库目录
+                </button>
+            {/if}
+        </div>
+
+        <div class="composer-shell" class:img={imageMode} class:mobile={isMobile}>
+            {#if quoteText}
+                <div class="ref-bar quote-bar">
+                    <span class="ref-name" title={quoteText.slice(0, 200)}>引用：{quoteLabel || "笔记"}（约 {estimateTokens(quoteText)} token）</span>
+                    <button class="ref-x" on:click={clearQuote} title="移除引用" aria-label="移除引用">
+                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
+                    </button>
+                </div>
+            {/if}
+            {#if refFile || refError}
+                <div class="ref-bar">
+                    {#if refFile}
+                        <span class="ref-name" title={refFile.name}>参考图：{refFile.name}</span>
+                        <button class="ref-x" on:click={clearReference} title="去掉参考图" aria-label="去掉参考图">
+                            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
+                        </button>
+                    {:else}
+                        <span class="ref-err">{refError}</span>
+                    {/if}
+                </div>
+            {/if}
+
+            <textarea
+                id="compose-input"
+                bind:this={composeEl}
+                bind:value={input}
+                on:input={() => autoGrow(composeEl)}
+                placeholder={imageMode ? "描述你想要的画面…" : "写内容或要求…"}
+                rows="2"
+                enterkeyhint={isMobile ? "send" : undefined}
+                disabled={streaming || generating}
+            ></textarea>
+
+            <div class="compose" class:mobile={isMobile}>
+                <div class="compose-tools">
+                    {#if !imageMode}
+                        {#if canThink}
+                            <button class="pill" on:click={() => cycleThinking()}>
+                                思考：{levelLabels[cfg.thinking]}
+                                <svg class="caret-svg" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5" /></svg>
+                            </button>
+                        {:else}
+                            <span class="pill disabled">不支持思考</span>
+                        {/if}
+                        <div class="quote-anchor">
+                            <button
+                                class="pill"
+                                class:on={quoteMenu || !!quoteText || !!refFile}
+                                disabled={busyAny}
+                                on:click|stopPropagation={() => { imgPickerMenus = null; tplMenu = false; quoteMenu = !quoteMenu; }}
+                                title="引用思源选区/文档或附带图片给视觉模型"
+                            >
+                                引用
+                                <svg class="caret-svg" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5" /></svg>
+                            </button>
+                            {#if quoteMenu}
+                                <div class="menu quote-menu">
+                                    <button class="menu-item" on:click={quoteSelection}>引用选中文字</button>
+                                    <button class="menu-item" on:click={() => void quoteCurrentDoc()}>引用当前文档</button>
+                                    <button class="menu-item" on:click={() => { quoteMenu = false; pickReference(); }}>附带图片（看图）</button>
+                                </div>
+                            {/if}
+                        </div>
+                    {:else}
+                        <button
+                            class="pill upload"
+                            class:on={!!refFile}
+                            on:click={pickReference}
+                            title="选一张本地图片当参考图（图生图）"
+                            disabled={busyAny}
+                        >{refFile ? "换图" : "上传"}</button>
+
+                        <div class="menu-anchor">
+                            <button
+                                class="pill"
+                                class:on={imgPickerMenus === "size"}
+                                on:click={(e) => { e.stopPropagation(); tplMenu = false; imgPickerMenus = imgPickerMenus === "size" ? null : "size"; }}
+                                title={`图片大小（当前 ${sizePlan.label}）`}
+                                disabled={busyAny}
+                            >
+                                {imageSize}
+                                <svg class="caret-svg" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5" /></svg>
+                            </button>
+                            {#if imgPickerMenus === "size"}
+                                <div class="menu">
+                                    <div class="menu-title">图片大小（长边）</div>
+                                    {#each SIZES as s}
+                                        <button class="menu-item" class:active={imageSize === s} on:click={() => { pickSize(s); imgPickerMenus = null; }}>
+                                            {s}
+                                            <span class="px">长边 {longEdgeOf(s)}</span>
+                                        </button>
+                                    {/each}
+                                    <div class="menu-foot">
+                                        换算后：<b>{sizePlan.label}</b><br />
+                                        只认固定尺寸的模型会自动换成官方尺寸。
+                                    </div>
+                                </div>
+                            {/if}
+                        </div>
+
+                        <div class="menu-anchor">
+                            <button
+                                class="pill"
+                                class:on={imgPickerMenus === "ratio"}
+                                on:click={(e) => { e.stopPropagation(); tplMenu = false; imgPickerMenus = imgPickerMenus === "ratio" ? null : "ratio"; }}
+                                title={`图片比例（当前 ${sizePlan.label}）`}
+                                disabled={busyAny}
+                            >
+                                {imageRatio}
+                                <svg class="caret-svg" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5" /></svg>
+                            </button>
+                            {#if imgPickerMenus === "ratio"}
+                                <div class="menu ratio-menu">
+                                    <div class="menu-title">图片比例</div>
+                                    <div class="ratio-grid">
+                                        {#each RATIOS as r}
+                                            <button
+                                                class="menu-item"
+                                                class:active={imageRatio === r}
+                                                on:click={() => { pickRatio(r); imgPickerMenus = null; }}
+                                            >
+                                                <span class="ratio-icon" style={`width:${ratioIcon(r).w}px;height:${ratioIcon(r).h}px`}></span>
+                                                {r}
+                                            </button>
+                                        {/each}
+                                    </div>
+                                    <div class="menu-foot">当前：<b>{imageSize} · {imageRatio} → {sizePlan.label}</b></div>
+                                </div>
+                            {/if}
+                        </div>
+
+                        <button class="pill opt" on:click={() => void optimizePrompt()} disabled={busyAny} title="用聊天模型把你写的话改写成中文提示词">
+                            {optimizing ? "优化中…" : "优化"}
+                        </button>
+                    {/if}
+                </div>
+
+                <div class="compose-send">
+                    {#if imageMode && sizePlan.adjusted}
+                        <span class="px-hint warn-size" title={sizePlan.note}>已换 {sizePlan.label}</span>
+                    {:else if !imageMode && !isMobile}
+                        <span class="kbd-hint">Ctrl+↵</span>
+                    {/if}
+                    {#if streaming || generating}
+                        <button class="danger" on:click={stopAll}>停止</button>
+                    {:else}
+                        <button class="primary" on:click={send}>{imageMode ? "生成" : "发送"}</button>
+                    {/if}
+                </div>
+            </div>
+        </div>
     </div>
+
+    <!-- 全高覆盖抽屉：直接挂在 .panel 下，消除设置页底部露出输入区的割裂感 -->
+    {#if drawer}
+        <button class="drawer-mask" on:click={() => (drawer = null)} aria-label="关闭抽屉"></button>
+        <div class="drawer">
+            <div class="drawer-head">
+                <span>{drawerTitle}</span>
+                <button class="x" on:click={() => (drawer = null)} title="关闭" aria-label="关闭">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
+                </button>
+            </div>
+            <div class="drawer-body">
+                {#if drawer === "settings"}
+                    <SettingsPanel {persist} busy={busyAny} />
+                {:else if drawer === "templates"}
+                    <TemplateManager {templates} onChange={onTemplatesChanged} />
+                {:else if drawer === "mcp"}
+                    <McpSettings
+                        servers={mcpServers}
+                        states={mcpStates}
+                        {canLaunchProcess}
+                        onChange={onMcpChanged}
+                        onTest={connectMcp}
+                    />
+                {:else if drawer === "history"}
+                    <div class="hist-list">
+                        <button class="new-chat" on:click={() => { newChat(); drawer = null; }}>+ 新对话</button>
+                        {#if sessions.length}
+                            {#if confirmClearHist}
+                                <div class="confirm-hist">
+                                    <span>清空全部 {confirmClearHist.count} 个历史对话{confirmClearHist.imgNote}？删掉后无法恢复。</span>
+                                    <div class="confirm-hist-btns">
+                                        <button class="confirm-hist-no" on:click={cancelClearHist}>取消</button>
+                                        <button class="confirm-hist-yes" on:click={confirmDoClearHist}>确认清空</button>
+                                    </div>
+                                </div>
+                            {:else}
+                                <button class="clear-hist" on:click={clearAllSessions}>
+                                    清空全部历史（{sessions.length} 个）
+                                </button>
+                            {/if}
+                        {/if}
+                        {#if sessions.length === 0}
+                            <div class="hist-empty">还没有历史对话，聊过一次就会自动保存。</div>
+                        {:else}
+                            {#each sessions as s}
+                                <div class="hist-item" class:current={s.id === currentSessionId}>
+                                    <button class="hist-main" on:click={() => { openSession(s.id); drawer = null; }}>
+                                        <span class="hist-title">{s.title}</span>
+                                        <span class="hist-meta">{s.messages.length} 条</span>
+                                    </button>
+                                    <button class="hist-del" on:click={() => deleteSession(s.id)} title="删除" aria-label="删除对话">
+                                        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
+                                    </button>
+                                </div>
+                            {/each}
+                        {/if}
+                    </div>
+                {/if}
+            </div>
+        </div>
+    {/if}
 
     <!-- 选文件用的隐藏 input -->
     <input
@@ -2423,78 +2855,177 @@
         display: flex;
         flex-direction: column;
         height: 100%;
-        font-size: 13px;
-        color: var(--b3-theme-on-background);
-        background: var(--b3-theme-background);
-        /* 模型切换器和它的遮罩是 absolute，必须有个定位祖先，否则会跑到视口左上角 */
         position: relative;
+        font-family: var(--b3-font-family, inherit);
+        font-size: 13px;
+        color: var(--ai-ink);
+        background: var(--ai-bg);
+        overflow: hidden;
+        --ai-bg: var(--b3-theme-background);
+        --ai-surface: var(--b3-theme-surface);
+        --ai-line: var(--b3-border-color);
+        --ai-ink: var(--b3-theme-on-background);
+        --ai-muted: var(--b3-theme-on-surface);
+        --ai-accent: var(--b3-theme-primary);
+        --ai-on-accent: var(--b3-theme-on-primary);
+        --ai-danger: var(--b3-theme-error);
+        --ai-ok: #1f883d;
+        --ai-img: #2f6b9a;
+        --ai-soft: rgba(128, 128, 128, 0.08);
+        --ai-hover: rgba(128, 128, 128, 0.13);
+        --ai-accent-soft: rgba(128, 128, 128, 0.14);
+        --ai-img-soft: rgba(47, 107, 154, 0.12);
+        --ai-danger-soft: rgba(210, 60, 60, 0.1);
+        --ai-r-sm: 6px;
+        --ai-r-md: 8px;
+        --ai-r-lg: 12px;
+        --ai-r-pill: 999px;
+        --ai-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        --ai-shadow: 0 10px 30px rgba(0, 0, 0, 0.14);
+    }
+    @supports (color: color-mix(in srgb, red 10%, transparent)) {
+        .panel {
+            --ai-soft: color-mix(in srgb, var(--ai-ink) 5%, transparent);
+            --ai-hover: color-mix(in srgb, var(--ai-ink) 9%, transparent);
+            --ai-accent-soft: color-mix(in srgb, var(--ai-accent) 12%, transparent);
+            --ai-img-soft: color-mix(in srgb, var(--ai-img) 12%, transparent);
+            --ai-danger-soft: color-mix(in srgb, var(--ai-danger) 10%, transparent);
+        }
+    }
+    :global([data-theme-mode="dark"]) .panel {
+        --ai-ok: #57ab5a;
+        --ai-img: #6ea8dc;
+        --ai-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+    }
+    .panel :global(button:focus-visible),
+    .panel :global(input:focus-visible),
+    .panel :global(textarea:focus-visible) {
+        outline: 2px solid var(--ai-accent);
+        outline-offset: 1px;
     }
 
-    /* ---------- 顶栏 ---------- */
+    .grow {
+        flex: 1;
+        min-width: 4px;
+    }
+
+    /* ---------- 顶栏（固定 40px，与 .picker-layer top: 40px 对齐） ---------- */
     .topbar {
         display: flex;
         align-items: center;
-        gap: 8px;
-        padding: 8px 12px;
-        border-bottom: 1px solid var(--b3-border-color);
+        gap: 6px;
+        height: 40px;
+        padding: 0 10px;
+        box-sizing: border-box;
+        border-bottom: 1px solid var(--ai-line);
+        background: var(--ai-bg);
         flex-shrink: 0;
-    }
-    .brand {
-        font-size: 12.5px;
-        font-weight: 600;
-        color: var(--b3-theme-on-background);
-        flex-shrink: 0;
-    }
-    .grow {
-        flex: 1;
     }
     .model-btn {
-        border: 1px solid var(--b3-border-color);
-        background: var(--b3-theme-surface);
-        color: var(--b3-theme-on-surface);
-        font-size: 11px;
-        border-radius: 6px;
-        padding: 2px 7px;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex: 0 1 auto;
+        min-width: 0;
+        height: 28px;
+        padding: 0 8px;
+        border: 1px solid transparent;
+        border-radius: var(--ai-r-sm);
+        background: var(--ai-soft);
+        color: var(--ai-ink);
+        font-size: 12px;
+        font-family: inherit;
         cursor: pointer;
-        max-width: 130px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
     }
-    .model-btn:hover {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
-    }
+    .model-btn:hover,
     .model-btn.open {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
-    }
-    .dot-api {
-        width: 6px;
-        height: 6px;
-        border-radius: 50%;
-        background: #34a853;
-        flex-shrink: 0;
-    }
-    /* 画图模式：小圆点换橙色，一眼看出跟聊天不是一套 */
-    .dot-api.draw {
-        background: #e08b2d;
+        background: var(--ai-hover);
+        border-color: var(--ai-line);
     }
     .model-btn.img {
-        border-color: #d9a25c;
-        color: #b87413;
+        background: var(--ai-img-soft);
+        color: var(--ai-img);
+    }
+    .dot-api {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--ai-ok);
+        flex-shrink: 0;
+    }
+    .dot-api.draw {
+        border-radius: 2px;
+        background: var(--ai-img);
     }
     .mb-text {
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
     }
+    .mb-api {
+        opacity: 0.68;
+        font-weight: 400;
+    }
+    .mb-sep {
+        padding: 0 3px;
+        opacity: 0.45;
+    }
+    .mb-model {
+        font-weight: 600;
+    }
+    .caret-svg {
+        flex-shrink: 0;
+        opacity: 0.6;
+    }
+    .top-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        flex-shrink: 0;
+    }
+    .icon-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        height: 28px;
+        padding: 0 7px;
+        border: none;
+        border-radius: var(--ai-r-sm);
+        background: transparent;
+        color: var(--ai-muted);
+        font-size: 12px;
+        font-family: inherit;
+        cursor: pointer;
+        white-space: nowrap;
+        flex-shrink: 0;
+    }
+    .icon-btn:hover {
+        background: var(--ai-soft);
+        color: var(--ai-ink);
+    }
+    .icon-btn.gear {
+        width: 28px;
+        padding: 0;
+    }
+    .pill-num {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 18px;
+        height: 16px;
+        padding: 0 5px;
+        border-radius: var(--ai-r-pill);
+        background: var(--ai-soft);
+        color: var(--ai-muted);
+        font-size: 11px;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+        line-height: 1;
+    }
 
-    /* ---------- 模型切换器 ---------- */
-    /*
-     * 只覆盖「顶栏以下」这一层。顶栏和输入区不在里面，
-     * 所以遮罩再怎么写错也点不掉它们，不会整片失效。
-     */
+    /* ---------- 模型切换器（.picker-layer 安全边界保留） ---------- */
     .picker-layer {
         position: absolute;
         top: 40px;
@@ -2510,341 +3041,231 @@
     .picker-mask {
         position: absolute;
         inset: 0;
-        background: rgba(0, 0, 0, 0.12);
+        background: rgba(0, 0, 0, 0.14);
         border: none;
         padding: 0;
         cursor: default;
     }
     .picker {
         position: absolute;
-        top: 0;
-        left: 78px;
-        width: 268px;
-        /* 在 layer 内部滚动，永远不超出面板 */
-        max-height: 100%;
+        top: 6px;
+        left: 10px;
+        right: 10px;
+        max-width: 320px;
+        max-height: calc(100% - 14px);
         overflow-y: auto;
         -webkit-overflow-scrolling: touch;
-        background: var(--b3-theme-background);
-        border: 1px solid var(--b3-border-color);
-        border-radius: 10px;
-        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
-        padding: 8px 0 0;
+        background: var(--ai-bg);
+        border: 1px solid var(--ai-line);
+        border-radius: var(--ai-r-lg);
+        box-shadow: var(--ai-shadow);
+        padding: 6px 0 0;
     }
-    /* 手机端：从底部弹出，条目加大好点 */
     .picker.sheet {
         top: auto;
         left: 0;
         right: 0;
         bottom: 0;
-        width: auto;
-        max-height: 100%;
+        max-width: none;
+        max-height: 82%;
         border-radius: 16px 16px 0 0;
         border-left: none;
         border-right: none;
         border-bottom: none;
-        box-shadow: 0 -8px 30px rgba(0, 0, 0, 0.22);
-        padding-top: 5px;
+        padding-top: 6px;
     }
     .sheet-bar {
         width: 36px;
         height: 4px;
         border-radius: 2px;
-        background: var(--b3-border-color);
+        background: var(--ai-line);
         margin: 2px auto 8px;
     }
     .picker-title {
-        font-size: 11px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.65;
-        padding: 2px 12px 6px;
+        padding: 4px 14px 8px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--ai-muted);
     }
     .api-group {
-        border-top: 1px solid var(--b3-border-color);
-        padding: 6px 0;
+        border-top: 1px solid var(--ai-line);
+        padding: 6px 6px;
     }
     .api-name {
         display: flex;
         align-items: center;
         gap: 6px;
-        font-size: 11px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.8;
-        padding: 2px 12px 4px;
+        padding: 4px 8px 6px;
+        font-size: 11.5px;
+        color: var(--ai-muted);
+    }
+    .api-label {
+        font-weight: 600;
+        color: var(--ai-ink);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
     }
     .api-name em {
+        margin-left: auto;
         font-style: normal;
-        opacity: 0.6;
-        font-size: 10px;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        opacity: 0.72;
+        flex-shrink: 0;
     }
     .api-empty {
-        font-size: 11px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.55;
-        padding: 2px 12px 4px;
+        padding: 4px 8px 6px;
+        font-size: 11.5px;
+        color: var(--ai-muted);
+        opacity: 0.75;
     }
     .model-row {
         display: flex;
         align-items: center;
-        width: 100%;
-        border: none;
-        background: none;
-        text-align: left;
-        padding: 6px 12px;
-        font-size: 12.5px;
-        color: var(--b3-theme-on-background);
-        cursor: pointer;
         gap: 8px;
+        width: 100%;
+        min-height: 32px;
+        padding: 5px 8px;
+        border: none;
+        border-radius: var(--ai-r-sm);
+        background: transparent;
+        color: var(--ai-ink);
+        font-size: 12.5px;
         font-family: inherit;
+        text-align: left;
+        cursor: pointer;
     }
     .model-row:hover {
-        background: var(--b3-theme-surface);
+        background: var(--ai-soft);
     }
     .model-row.active {
-        color: var(--b3-theme-primary);
+        background: var(--ai-accent-soft);
+        color: var(--ai-accent);
         font-weight: 600;
     }
-    /* 画图模型：橙色字 + 一个「画图」小标签，和聊天模型不会点混 */
-    .model-row.img {
-        color: #b87413;
-    }
     .model-row.img.active {
-        color: #c8760a;
+        background: var(--ai-img-soft);
+        color: var(--ai-img);
     }
     .model-row.bad {
-        opacity: 0.55;
-    }
-    .m-kind {
-        font-size: 9px;
-        border: 1px solid var(--b3-border-color);
-        border-radius: 6px;
-        padding: 0 4px;
-        line-height: 13px;
-        opacity: 0.75;
-        flex-shrink: 0;
-    }
-    .m-kind.img {
-        border-color: #d9a25c;
-        background: rgba(224, 139, 45, 0.12);
+        opacity: 0.58;
     }
     .m-name {
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
     }
+    .m-kind {
+        flex-shrink: 0;
+        padding: 1px 6px;
+        border-radius: var(--ai-r-sm);
+        background: var(--ai-soft);
+        color: var(--ai-muted);
+        font-size: 11px;
+        font-weight: 500;
+        line-height: 1.4;
+    }
+    .m-kind.img {
+        background: var(--ai-img-soft);
+        color: var(--ai-img);
+    }
     .m-check {
+        display: inline-flex;
+        align-items: center;
         margin-left: auto;
-        font-size: 12px;
-        color: var(--b3-theme-primary);
+        color: currentColor;
         flex-shrink: 0;
     }
     .picker-foot {
-        display: block;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
         width: 100%;
+        padding: 10px 14px;
         border: none;
-        border-top: 1px solid var(--b3-border-color);
-        background: none;
-        text-align: left;
-        padding: 8px 12px;
-        font-size: 11px;
-        color: var(--b3-theme-primary);
-        cursor: pointer;
+        border-top: 1px solid var(--ai-line);
+        background: transparent;
+        color: var(--ai-muted);
+        font-size: 12px;
         font-family: inherit;
-        border-radius: 0 0 10px 10px;
+        cursor: pointer;
     }
     .picker-foot:hover {
-        background: var(--b3-theme-surface);
-    }
-    .picker.sheet .picker-title,
-    .picker.sheet .api-name,
-    .picker.sheet .api-empty {
-        padding-left: 16px;
+        background: var(--ai-soft);
+        color: var(--ai-ink);
     }
     .picker.sheet .model-row {
-        padding: 11px 16px;
+        min-height: 42px;
+        padding: 8px 12px;
         font-size: 14px;
     }
     .picker.sheet .picker-foot {
-        padding: 12px 16px;
-        font-size: 12.5px;
-        border-radius: 0;
-    }
-    .caret {
-        font-size: 9px;
-        opacity: 0.6;
-        margin-left: 2px;
-    }
-    .icon-btn {
-        border: 1px solid transparent;
-        background: none;
-        color: var(--b3-theme-on-surface);
-        font-size: 11px;
-        padding: 3px 7px;
-        border-radius: 6px;
-        cursor: pointer;
-        white-space: nowrap;
-        flex-shrink: 0;
-    }
-    .icon-btn:hover {
-        background: var(--b3-theme-surface);
-        color: var(--b3-theme-primary);
-        border-color: var(--b3-border-color);
-    }
-    .icon-btn.gear {
+        min-height: 44px;
+        padding: 10px 16px;
         font-size: 13px;
     }
-    .pill-num {
-        display: inline-block;
-        margin-left: 3px;
-        padding: 0 4px;
-        border-radius: 6px;
-        background: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
-        font-size: 9px;
-        line-height: 13px;
-    }
 
-    /* ---------- 生图模式提示条 ---------- */
+    /* ---------- 状态与模式提示条 ---------- */
     .img-banner {
         display: flex;
         align-items: center;
-        gap: 6px;
+        gap: 8px;
         padding: 6px 12px;
-        font-size: 11px;
-        line-height: 1.5;
-        color: #96641a;
-        background: rgba(224, 139, 45, 0.13);
-        border-bottom: 1px solid var(--b3-border-color);
+        background: var(--ai-img-soft);
+        border-bottom: 1px solid var(--ai-line);
+        font-size: 11.5px;
+        line-height: 1.4;
+        color: var(--ai-ink);
         flex-shrink: 0;
     }
     .ib-tag {
-        background: #e08b2d;
+        padding: 1px 6px;
+        border-radius: var(--ai-r-sm);
+        background: var(--ai-img);
         color: #fff;
-        border-radius: 8px;
-        padding: 0 6px;
-        font-size: 10px;
-        line-height: 16px;
-        flex-shrink: 0;
-    }
-
-    /* ---------- 提示词：平铺 ---------- */
-    .tpl-bar {
-        display: flex;
-        gap: 6px;
-        align-items: flex-start;
-        padding: 7px 12px;
-        background: var(--b3-theme-surface);
-        border-bottom: 1px solid var(--b3-border-color);
-        flex-shrink: 0;
-    }
-    .tpl-label {
-        font-size: 10.5px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.7;
-        padding-top: 4px;
-        flex-shrink: 0;
-    }
-    .tpl-list {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 5px;
-        flex: 1;
-    }
-    .tpl {
-        border: 1px solid var(--b3-border-color);
-        background: var(--b3-theme-background);
-        border-radius: 11px;
-        padding: 3px 10px;
         font-size: 11px;
-        color: var(--b3-theme-on-surface);
-        cursor: pointer;
-        max-width: 100%;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
+        font-weight: 600;
+        flex-shrink: 0;
     }
-    .tpl:hover {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
+    .ib-text {
+        min-width: 0;
+        color: var(--ai-muted);
     }
-    .tpl.active {
-        background: var(--b3-theme-primary);
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
-        font-weight: 500;
-    }
-    .tpl.add {
-        border-style: dashed;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.7;
-        padding: 3px 9px;
-    }
-
-    /* ---------- MCP 状态条 ---------- */
-    .mcp-bar {
-        display: flex;
-        align-items: center;
-        gap: 7px;
-        width: 100%;
-        text-align: left;
+    .warn-note {
         padding: 6px 12px;
-        font-size: 11px;
-        color: var(--b3-theme-on-surface);
-        background: var(--b3-theme-surface);
-        border: none;
-        border-bottom: 1px solid var(--b3-border-color);
-        cursor: pointer;
+        font-size: 11.5px;
+        line-height: 1.5;
+        color: var(--ai-danger);
+        background: var(--ai-danger-soft);
+        border-bottom: 1px solid var(--ai-line);
+        word-break: break-word;
         flex-shrink: 0;
-        font-family: inherit;
     }
-    .mcp-bar:hover {
-        background: var(--b3-theme-background);
+    .warn-note.info {
+        color: var(--ai-muted);
+        background: var(--ai-soft);
     }
-    .mcp-bar.warn {
-        color: var(--b3-theme-error);
-    }
-    .mcp-bar.off {
-        opacity: 0.7;
-    }
+
     .dot {
         width: 7px;
         height: 7px;
         border-radius: 50%;
-        background: var(--b3-theme-on-surface);
-        opacity: 0.4;
+        background: var(--ai-muted);
+        opacity: 0.45;
         flex-shrink: 0;
     }
     .dot.ok {
-        background: #34a853;
+        background: var(--ai-ok);
         opacity: 1;
     }
     .dot.err {
-        background: #e67e22;
+        background: var(--ai-danger);
         opacity: 1;
     }
-    .mcp-text {
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-    }
-    .chev {
-        opacity: 0.4;
-    }
-    .warn-note {
-        padding: 6px 12px;
-        font-size: 11px;
-        line-height: 1.6;
-        color: var(--b3-theme-error);
-        background: var(--b3-theme-surface);
-        border-bottom: 1px solid var(--b3-border-color);
-        word-break: break-all;
-    }
-    /* 手机端通道说明不是错误，用中性色，别吓人 */
-    .warn-note.info {
-        color: var(--b3-theme-on-surface);
-        opacity: 0.85;
-    }
 
-    /* ---------- 对话区 + 抽屉 ---------- */
+    /* ---------- 对话区与空态 ---------- */
     .stage {
         flex: 1;
         position: relative;
@@ -2855,19 +3276,74 @@
         position: absolute;
         inset: 0;
         overflow-y: auto;
-        padding: 12px;
+        padding: 14px 12px;
         display: flex;
         flex-direction: column;
-        gap: 10px;
+        gap: 12px;
     }
     .empty {
-        color: var(--b3-theme-on-surface);
-        font-size: 12px;
-        line-height: 1.9;
-        opacity: 0.8;
+        margin: auto;
+        padding: 24px 18px;
+        max-width: 300px;
+        text-align: center;
+        color: var(--ai-muted);
     }
-    .empty p {
-        margin: 0 0 6px;
+    .empty-mark {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 40px;
+        height: 40px;
+        margin-bottom: 10px;
+        border-radius: var(--ai-r-lg);
+        background: var(--ai-soft);
+        color: var(--ai-ink);
+        opacity: 0.85;
+    }
+    .empty-title {
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--ai-ink);
+        margin-bottom: 6px;
+        line-height: 1.4;
+    }
+    .empty-sub {
+        margin: 0;
+        font-size: 12.5px;
+        line-height: 1.65;
+        color: var(--ai-muted);
+    }
+    .empty-actions,
+    .empty-tpls {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 6px;
+        margin-top: 14px;
+    }
+    .empty-btn,
+    .empty-tpl {
+        padding: 5px 11px;
+        border: 1px solid var(--ai-line);
+        border-radius: var(--ai-r-pill);
+        background: var(--ai-bg);
+        color: var(--ai-ink);
+        font-size: 12px;
+        font-family: inherit;
+        cursor: pointer;
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .empty-btn:hover,
+    .empty-tpl:hover {
+        border-color: var(--ai-accent);
+        color: var(--ai-accent);
+    }
+    .empty-tpl.ghost {
+        border-style: dashed;
+        color: var(--ai-muted);
     }
 
     .row {
@@ -2880,28 +3356,27 @@
         justify-content: flex-start;
     }
     .bubble {
-        max-width: 82%;
-        font-size: 13px;
-        line-height: 1.7;
-        padding: 8px 11px;
-        border-radius: 10px;
-        word-break: break-word;
+        max-width: 86%;
         min-width: 0;
+        font-size: 13px;
+        line-height: 1.68;
+        word-break: break-word;
     }
     .bubble.me {
-        background: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
-        border-bottom-right-radius: 3px;
+        padding: 9px 12px;
+        border-radius: 12px 12px 4px 12px;
+        background: var(--ai-accent);
+        color: var(--ai-on-accent);
         white-space: pre-wrap;
     }
     .bubble.ai {
-        background: var(--b3-theme-surface);
-        color: var(--b3-theme-on-background);
-        border-bottom-left-radius: 3px;
+        padding: 10px 13px;
+        border-radius: 12px 12px 12px 4px;
+        background: var(--ai-surface);
+        color: var(--ai-ink);
     }
-
     .md {
-        line-height: 1.75;
+        line-height: 1.72;
         word-break: break-word;
     }
     .streaming-text {
@@ -2925,15 +3400,17 @@
         margin: 0 0 8px;
     }
     .md :global(code) {
-        background: var(--b3-theme-background);
         padding: 1px 4px;
-        border-radius: 3px;
+        border-radius: 4px;
+        background: var(--ai-bg);
+        font-family: var(--ai-mono);
         font-size: 12px;
     }
     .md :global(pre) {
-        background: var(--b3-theme-background);
-        padding: 8px;
-        border-radius: var(--b3-border-radius);
+        padding: 9px 10px;
+        border-radius: var(--ai-r-md);
+        background: var(--ai-bg);
+        border: 1px solid var(--ai-line);
         overflow-x: auto;
     }
     .md :global(table) {
@@ -2943,181 +3420,714 @@
     }
     .md :global(th),
     .md :global(td) {
-        border: 1px solid var(--b3-border-color);
+        border: 1px solid var(--ai-line);
         padding: 4px 8px;
         font-size: 12px;
     }
     .reason-toggle {
         border: none;
         background: none;
-        color: var(--b3-theme-on-surface);
+        color: var(--ai-muted);
         cursor: pointer;
-        font-size: 11px;
+        font-size: 11.5px;
+        font-family: inherit;
         padding: 0;
         margin-bottom: 6px;
-        opacity: 0.7;
+    }
+    .reason-toggle:hover {
+        color: var(--ai-ink);
     }
     .reasoning {
-        font-size: 11px;
-        line-height: 1.7;
-        color: var(--b3-theme-on-surface);
-        background: var(--b3-theme-background);
-        padding: 8px;
-        border-radius: var(--b3-border-radius);
         margin-bottom: 8px;
+        padding: 6px 10px;
+        border-left: 2px solid var(--ai-line);
+        background: var(--ai-soft);
+        border-radius: 0 var(--ai-r-sm) var(--ai-r-sm) 0;
+        font-size: 11.5px;
+        line-height: 1.65;
+        color: var(--ai-muted);
         white-space: pre-wrap;
         max-height: 200px;
         overflow-y: auto;
     }
     .copy {
-        margin-top: 6px;
+        margin-top: 7px;
         padding: 3px 10px;
-        border: 1px solid var(--b3-border-color);
-        border-radius: var(--b3-border-radius);
-        background: var(--b3-theme-background);
-        color: var(--b3-theme-on-surface);
+        border: 1px solid var(--ai-line);
+        border-radius: var(--ai-r-sm);
+        background: var(--ai-bg);
+        color: var(--ai-muted);
+        font-size: 11.5px;
+        font-family: inherit;
         cursor: pointer;
-        font-size: 11px;
     }
     .copy:hover {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
+        border-color: var(--ai-accent);
+        color: var(--ai-accent);
     }
-    /* 我发出的消息：复制 / 重发 并排一行，颜色跟着气泡反色走 */
+    .ai-actions,
     .mine-actions {
         display: flex;
+        flex-wrap: wrap;
         gap: 6px;
+    }
+    .mine-actions {
         justify-content: flex-end;
+    }
+    .write-confirm {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 9px 12px;
+        border-top: 1px solid var(--ai-danger);
+        background: var(--ai-danger-soft);
+        font-size: 12px;
+        line-height: 1.5;
+        flex-shrink: 0;
+    }
+    .wc-args {
+        margin-top: 3px;
+        font-family: var(--ai-mono);
+        font-size: 11px;
+        color: var(--ai-muted);
+        word-break: break-all;
+    }
+    .wc-btns {
+        display: flex;
+        justify-content: flex-end;
+        gap: 6px;
+    }
+    .wc-no,
+    .wc-yes {
+        height: 26px;
+        padding: 0 11px;
+        border: 1px solid var(--ai-line);
+        border-radius: var(--ai-r-sm);
+        background: var(--ai-bg);
+        color: var(--ai-ink);
+        font-size: 12px;
+        font-family: inherit;
+        cursor: pointer;
+    }
+    .wc-yes {
+        border-color: var(--ai-danger);
+        background: var(--ai-danger);
+        color: #fff;
+    }
+    .quote-anchor {
+        position: relative;
+        display: inline-flex;
+    }
+    .menu.quote-menu {
+        min-width: 152px;
+    }
+    .quote-bar .ref-name {
+        color: var(--ai-accent);
     }
     .bubble.me .copy {
         background: transparent;
-        border-color: rgba(255, 255, 255, 0.45);
-        color: var(--b3-theme-on-primary);
-        opacity: 0.85;
+        border-color: currentColor;
+        color: var(--ai-on-accent);
+        opacity: 0.78;
     }
     .bubble.me .copy:hover {
-        background: rgba(255, 255, 255, 0.15);
-        border-color: var(--b3-theme-on-primary);
-        color: var(--b3-theme-on-primary);
         opacity: 1;
+        border-color: currentColor;
+        color: var(--ai-on-accent);
     }
     .typing {
-        font-size: 11px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.7;
         align-self: flex-start;
+        font-size: 12px;
+        color: var(--ai-muted);
+    }
+    @media (prefers-reduced-motion: no-preference) {
+        .dots {
+            display: inline-block;
+            animation: ai-pulse 1.2s ease-in-out infinite;
+        }
+    }
+    @keyframes ai-pulse {
+        0%, 100% { opacity: 0.35; }
+        50% { opacity: 1; }
     }
 
-    /* ---------- 生成的图片卡片 ---------- */
+    /* ---------- 图片卡片 ---------- */
     .img-card {
         width: 100%;
-        border: 1px solid var(--b3-border-color);
-        border-radius: 10px;
+        border: 1px solid var(--ai-line);
+        border-radius: var(--ai-r-md);
         overflow: hidden;
-        background: var(--b3-theme-background);
+        background: var(--ai-bg);
     }
     .img-thumb {
         display: block;
         width: 100%;
         height: auto;
-        /* 4K 图直接铺满会把面板撑得老长，限个高，点开看原图的事交给「保存到电脑」 */
         max-height: 320px;
         object-fit: contain;
-        background: var(--b3-theme-surface);
+        background: var(--ai-surface);
     }
     .img-missing {
         padding: 24px 12px;
         text-align: center;
-        font-size: 11.5px;
-        line-height: 1.7;
-        color: var(--b3-theme-on-surface);
-        background: var(--b3-theme-surface);
-        opacity: 0.8;
+        font-size: 12px;
+        line-height: 1.65;
+        color: var(--ai-muted);
+        background: var(--ai-soft);
+    }
+    .retry-wrap {
+        margin-top: 8px;
     }
     .retry-img {
-        padding: 3px 12px;
-        font-size: 10.5px;
+        padding: 4px 12px;
+        border: 1px solid var(--ai-line);
+        border-radius: var(--ai-r-sm);
+        background: var(--ai-bg);
+        color: var(--ai-accent);
+        font-size: 12px;
         font-family: inherit;
-        border: 1px solid var(--b3-border-color);
-        background: var(--b3-theme-background);
-        color: var(--b3-theme-primary);
-        border-radius: 6px;
         cursor: pointer;
     }
     .retry-img:hover {
-        border-color: var(--b3-theme-primary);
+        border-color: var(--ai-accent);
     }
     .img-body {
-        padding: 8px 10px 10px;
+        padding: 9px 10px 10px;
     }
     .img-prompt {
-        font-size: 11.5px;
-        line-height: 1.65;
-        color: var(--b3-theme-on-background);
+        font-size: 12px;
+        line-height: 1.6;
+        color: var(--ai-ink);
     }
     .img-meta {
         margin-top: 4px;
-        font-size: 10px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.75;
-        word-break: break-all;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        color: var(--ai-muted);
+        word-break: break-word;
     }
     .img-actions {
         display: flex;
-        gap: 7px;
-        margin-top: 8px;
+        gap: 8px;
+        margin-top: 9px;
     }
     .img-actions button {
         flex: 1;
-        padding: 5px 0;
-        font-size: 11.5px;
+        padding: 6px 0;
+        border: 1px solid var(--ai-line);
+        border-radius: var(--ai-r-sm);
+        background: var(--ai-bg);
+        color: var(--ai-ink);
+        font-size: 12px;
         font-family: inherit;
-        border: 1px solid var(--b3-border-color);
-        background: var(--b3-theme-background);
-        color: var(--b3-theme-on-surface);
-        border-radius: 6px;
         cursor: pointer;
     }
     .img-actions button:hover {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
+        border-color: var(--ai-accent);
+        color: var(--ai-accent);
     }
-    .img-actions button.primary2 {
-        background: var(--b3-theme-primary);
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
+    .img-actions button.img-save {
+        background: var(--ai-accent);
+        border-color: var(--ai-accent);
+        color: var(--ai-on-accent);
     }
-    .img-actions button.primary2:hover {
-        filter: brightness(1.08);
-        color: var(--b3-theme-on-primary);
+    .img-actions button.img-save:hover {
+        filter: brightness(1.06);
+        color: var(--ai-on-accent);
     }
-    /* 我发的消息里那句"参考图：xxx" */
     .ref-chip {
         display: inline-flex;
         align-items: center;
-        gap: 5px;
-        background: rgba(255, 255, 255, 0.2);
-        border-radius: 6px;
-        padding: 2px 7px;
-        font-size: 10.5px;
-        margin-bottom: 5px;
+        gap: 6px;
+        padding: 2px 8px;
+        margin-bottom: 6px;
+        border-radius: var(--ai-r-sm);
+        border: 1px solid currentColor;
+        font-size: 11.5px;
+        opacity: 0.9;
     }
     .ref-dot {
-        width: 8px;
-        height: 8px;
+        width: 6px;
+        height: 6px;
         border-radius: 2px;
-        background: rgba(255, 255, 255, 0.75);
+        background: currentColor;
         flex-shrink: 0;
     }
 
-    /* ---------- 抽屉 ---------- */
+    /* ---------- 底部状态与 MCP 轻状态行 ---------- */
+    .status {
+        padding: 6px 12px;
+        font-size: 11.5px;
+        line-height: 1.5;
+        color: var(--ai-muted);
+        background: var(--ai-soft);
+        border-top: 1px solid var(--ai-line);
+        word-break: break-word;
+        flex-shrink: 0;
+    }
+    .mcp-bar {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        width: 100%;
+        padding: 5px 12px;
+        border: none;
+        border-top: 1px solid var(--ai-line);
+        background: transparent;
+        color: var(--ai-muted);
+        font-size: 11.5px;
+        font-family: inherit;
+        text-align: left;
+        cursor: pointer;
+        flex-shrink: 0;
+    }
+    .mcp-bar:hover {
+        background: var(--ai-soft);
+        color: var(--ai-ink);
+    }
+    .mcp-bar.warn {
+        color: var(--ai-danger);
+        background: var(--ai-danger-soft);
+    }
+    .mcp-bar.off {
+        opacity: 0.8;
+    }
+    .mcp-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .chev-svg {
+        opacity: 0.55;
+        flex-shrink: 0;
+    }
+
+    /* ---------- 底部输入舱（Scheme A） ---------- */
+    .composer-dock {
+        padding: 8px 10px 10px;
+        border-top: 1px solid var(--ai-line);
+        background: var(--ai-bg);
+        flex-shrink: 0;
+    }
+    .ctrl-bar {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 7px;
+    }
+    .mode-seg {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px;
+        border-radius: var(--ai-r-md);
+        background: var(--ai-soft);
+        flex-shrink: 0;
+    }
+    .mode-tab {
+        padding: 3px 10px;
+        border: none;
+        border-radius: var(--ai-r-sm);
+        background: transparent;
+        color: var(--ai-muted);
+        font-size: 12px;
+        font-weight: 500;
+        font-family: inherit;
+        cursor: pointer;
+        white-space: nowrap;
+    }
+    .mode-tab:hover:not(:disabled):not(.active) {
+        color: var(--ai-ink);
+    }
+    .mode-tab.active {
+        background: var(--ai-bg);
+        color: var(--ai-ink);
+        font-weight: 600;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .mode-tab:disabled {
+        opacity: 0.5;
+        cursor: default;
+    }
+    .ctrl-bar.img .mode-tab.active {
+        color: var(--ai-img);
+    }
+
+    .tpl-anchor,
+    .menu-anchor {
+        position: relative;
+        display: inline-flex;
+        min-width: 0;
+    }
+    .tpl-active {
+        display: inline-flex;
+        align-items: center;
+        max-width: 210px;
+        border: 1px solid var(--ai-line);
+        border-radius: var(--ai-r-pill);
+        background: var(--ai-accent-soft);
+        color: var(--ai-accent);
+        overflow: hidden;
+    }
+    .tpl-trigger {
+        min-width: 0;
+        padding: 3px 4px 3px 10px;
+        border: none;
+        background: transparent;
+        color: inherit;
+        font-size: 11.5px;
+        font-weight: 500;
+        font-family: inherit;
+        cursor: pointer;
+    }
+    .tpl-trigger-text {
+        display: block;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 155px;
+    }
+    .tpl-clear {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
+        border: none;
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+        opacity: 0.78;
+        flex-shrink: 0;
+    }
+    .tpl-clear:hover {
+        opacity: 1;
+        background: var(--ai-hover);
+    }
+
+    .composer-shell {
+        border: 1px solid var(--ai-line);
+        border-radius: var(--ai-r-lg);
+        background: var(--ai-bg);
+        overflow: visible;
+    }
+    .composer-shell:focus-within {
+        border-color: var(--ai-accent);
+    }
+    .composer-shell.img:focus-within {
+        border-color: var(--ai-img);
+    }
+    .ref-bar {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--ai-line);
+        background: var(--ai-soft);
+        border-radius: var(--ai-r-lg) var(--ai-r-lg) 0 0;
+        font-size: 11.5px;
+    }
+    .ref-name {
+        flex: 1;
+        min-width: 0;
+        color: var(--ai-ink);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .ref-err {
+        color: var(--ai-danger);
+        line-height: 1.5;
+    }
+    .ref-x {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
+        border: none;
+        border-radius: var(--ai-r-sm);
+        background: transparent;
+        color: var(--ai-muted);
+        cursor: pointer;
+        flex-shrink: 0;
+    }
+    .ref-x:hover {
+        background: var(--ai-hover);
+        color: var(--ai-danger);
+    }
+
+    textarea {
+        display: block;
+        width: 100%;
+        box-sizing: border-box;
+        min-height: 44px;
+        max-height: 180px;
+        padding: 10px 12px 6px;
+        border: none;
+        resize: none;
+        background: transparent;
+        color: var(--ai-ink);
+        font-size: 13px;
+        font-family: inherit;
+        line-height: 1.55;
+        overflow-y: auto;
+    }
+    textarea:focus {
+        outline: none;
+    }
+    textarea:disabled {
+        opacity: 0.65;
+    }
+
+    .compose {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 4px 8px 8px;
+    }
+    .compose-tools {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 4px;
+        min-width: 0;
+    }
+    .compose-send {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        margin-left: auto;
+        flex-shrink: 0;
+    }
+    .kbd-hint {
+        font-size: 11px;
+        color: var(--ai-muted);
+        opacity: 0.62;
+        white-space: nowrap;
+    }
+    .px-hint {
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        color: var(--ai-muted);
+        white-space: nowrap;
+    }
+    .warn-size {
+        color: var(--ai-img);
+        font-weight: 500;
+    }
+
+    .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 26px;
+        padding: 0 9px;
+        border: 1px solid var(--ai-line);
+        border-radius: var(--ai-r-pill);
+        background: transparent;
+        color: var(--ai-muted);
+        font-size: 11.5px;
+        font-family: inherit;
+        cursor: pointer;
+        white-space: nowrap;
+    }
+    .pill:hover:not(:disabled) {
+        background: var(--ai-soft);
+        color: var(--ai-ink);
+    }
+    .pill.on {
+        border-color: var(--ai-accent);
+        background: var(--ai-accent-soft);
+        color: var(--ai-accent);
+    }
+    .pill.disabled {
+        opacity: 0.55;
+        cursor: default;
+        border-style: dashed;
+    }
+    .pill.folder {
+        border-color: transparent;
+        background: var(--ai-soft);
+        color: var(--ai-ink);
+    }
+    .pill.folder:hover {
+        background: var(--ai-hover);
+    }
+    .pill.upload.on,
+    .pill.opt:hover:not(:disabled) {
+        border-color: var(--ai-img);
+        color: var(--ai-img);
+        background: var(--ai-img-soft);
+    }
+    .pill:disabled {
+        opacity: 0.45;
+        cursor: default;
+    }
+
+    button.primary,
+    button.danger {
+        height: 28px;
+        padding: 0 14px;
+        border: none;
+        border-radius: var(--ai-r-sm);
+        font-size: 12.5px;
+        font-weight: 600;
+        font-family: inherit;
+        cursor: pointer;
+        white-space: nowrap;
+        flex-shrink: 0;
+    }
+    button.primary {
+        background: var(--ai-accent);
+        color: var(--ai-on-accent);
+    }
+    button.primary:hover {
+        filter: brightness(1.06);
+    }
+    button.danger {
+        background: var(--ai-danger);
+        color: #fff;
+    }
+
+    .compose.mobile .pill {
+        height: 34px;
+        padding: 0 11px;
+        font-size: 12.5px;
+    }
+    .compose.mobile button.primary,
+    .compose.mobile button.danger {
+        height: 36px;
+        padding: 0 16px;
+        font-size: 13.5px;
+    }
+    .composer-shell.mobile textarea {
+        font-size: 16px;
+        min-height: 52px;
+    }
+
+    /* ---------- 上弹菜单（模板 / 大小 / 比例） ---------- */
+    .menu {
+        position: absolute;
+        bottom: calc(100% + 6px);
+        left: 0;
+        z-index: 35;
+        min-width: 164px;
+        max-width: calc(100vw - 32px);
+        max-height: 300px;
+        overflow-y: auto;
+        padding: 6px;
+        border: 1px solid var(--ai-line);
+        border-radius: var(--ai-r-md);
+        background: var(--ai-bg);
+        box-shadow: var(--ai-shadow);
+    }
+    .menu.tpl-menu {
+        min-width: 188px;
+    }
+    .menu.ratio-menu {
+        left: -46px;
+        min-width: 224px;
+    }
+    .menu-title {
+        padding: 3px 8px 6px;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--ai-muted);
+    }
+    .menu-empty {
+        padding: 6px 8px;
+        font-size: 12px;
+        color: var(--ai-muted);
+    }
+    .menu-item {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        width: 100%;
+        min-height: 30px;
+        padding: 5px 8px;
+        border: none;
+        border-radius: var(--ai-r-sm);
+        background: transparent;
+        color: var(--ai-ink);
+        font-size: 12px;
+        font-family: inherit;
+        text-align: left;
+        cursor: pointer;
+    }
+    .menu-item:hover {
+        background: var(--ai-soft);
+    }
+    .menu-item.active {
+        background: var(--ai-accent-soft);
+        color: var(--ai-accent);
+        font-weight: 600;
+    }
+    .menu-label {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .menu-item .px {
+        margin-left: auto;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        color: var(--ai-muted);
+        font-weight: 400;
+    }
+    .ratio-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 2px;
+    }
+    .ratio-icon {
+        display: inline-block;
+        border: 1.5px solid currentColor;
+        border-radius: 2px;
+        opacity: 0.65;
+        flex-shrink: 0;
+        box-sizing: border-box;
+    }
+    .menu-foot {
+        margin-top: 4px;
+        padding: 6px 8px 3px;
+        border-top: 1px solid var(--ai-line);
+        font-size: 11px;
+        line-height: 1.55;
+        font-variant-numeric: tabular-nums;
+        color: var(--ai-muted);
+    }
+    .menu-foot-btn {
+        display: block;
+        width: 100%;
+        margin-top: 4px;
+        padding: 6px 8px 4px;
+        border: none;
+        border-top: 1px solid var(--ai-line);
+        background: transparent;
+        color: var(--ai-accent);
+        font-size: 12px;
+        font-family: inherit;
+        text-align: left;
+        cursor: pointer;
+    }
+    .menu-foot-btn:hover {
+        background: var(--ai-soft);
+        border-radius: 0 0 var(--ai-r-sm) var(--ai-r-sm);
+    }
+
+    /* ---------- 全高覆盖抽屉 ---------- */
     .drawer-mask {
         position: absolute;
         inset: 0;
-        background: rgba(0, 0, 0, 0.18);
-        z-index: 5;
+        z-index: 40;
         border: none;
         padding: 0;
+        background: rgba(0, 0, 0, 0.22);
         cursor: pointer;
     }
     .drawer {
@@ -3125,35 +4135,51 @@
         top: 0;
         right: 0;
         bottom: 0;
-        width: 82%;
-        background: var(--b3-theme-background);
-        border-left: 1px solid var(--b3-border-color);
-        box-shadow: -6px 0 18px rgba(0, 0, 0, 0.12);
+        width: 100%;
+        max-width: 460px;
+        z-index: 41;
         display: flex;
         flex-direction: column;
-        z-index: 6;
+        background: var(--ai-bg);
+        border-left: 1px solid var(--ai-line);
+        box-shadow: var(--ai-shadow);
+    }
+    @media (prefers-reduced-motion: no-preference) {
+        .drawer {
+            animation: ai-slide-in 150ms ease-out;
+        }
+    }
+    @keyframes ai-slide-in {
+        from { transform: translateX(16px); }
+        to { transform: translateX(0); }
     }
     .drawer-head {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        padding: 9px 12px;
-        border-bottom: 1px solid var(--b3-border-color);
-        font-size: 12px;
+        height: 44px;
+        padding: 0 12px 0 16px;
+        border-bottom: 1px solid var(--ai-line);
+        font-size: 14px;
         font-weight: 600;
+        color: var(--ai-ink);
         flex-shrink: 0;
     }
     .x {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 30px;
+        height: 30px;
         border: none;
-        background: none;
-        font-size: 17px;
-        color: var(--b3-theme-on-surface);
+        border-radius: var(--ai-r-sm);
+        background: transparent;
+        color: var(--ai-muted);
         cursor: pointer;
-        line-height: 1;
-        padding: 0 2px;
     }
     .x:hover {
-        color: var(--b3-theme-error);
+        background: var(--ai-soft);
+        color: var(--ai-ink);
     }
     .drawer-body {
         flex: 1;
@@ -3161,105 +4187,112 @@
         min-height: 0;
     }
 
-    /* 历史列表（放在抽屉里） */
+    /* ---------- 历史列表 ---------- */
     .hist-list {
-        padding: 10px 12px;
+        padding: 12px;
     }
     .new-chat {
         width: 100%;
-        padding: 7px;
+        height: 34px;
         margin-bottom: 8px;
-        border: 1px dashed var(--b3-border-color);
-        border-radius: var(--b3-border-radius);
+        border: 1px dashed var(--ai-line);
+        border-radius: var(--ai-r-md);
         background: transparent;
-        color: var(--b3-theme-primary);
+        color: var(--ai-accent);
+        font-size: 12.5px;
+        font-weight: 500;
+        font-family: inherit;
         cursor: pointer;
-        font-size: 12px;
     }
     .new-chat:hover {
-        border-color: var(--b3-theme-primary);
-        background: var(--b3-theme-surface);
+        border-color: var(--ai-accent);
+        background: var(--ai-accent-soft);
     }
-    /* 清空全部历史：危险操作，用错误色但保持低调 */
     .clear-hist {
         width: 100%;
-        padding: 6px;
-        margin-bottom: 8px;
-        border: 1px solid var(--b3-border-color);
-        border-radius: var(--b3-border-radius);
+        height: 30px;
+        margin-bottom: 10px;
+        border: 1px solid var(--ai-line);
+        border-radius: var(--ai-r-sm);
         background: transparent;
-        color: var(--b3-theme-on-surface);
-        cursor: pointer;
-        font-size: 11px;
+        color: var(--ai-muted);
+        font-size: 12px;
         font-family: inherit;
-        opacity: 0.8;
+        cursor: pointer;
     }
     .clear-hist:hover {
-        border-color: var(--b3-theme-error);
-        color: var(--b3-theme-error);
-        opacity: 1;
+        border-color: var(--ai-danger);
+        color: var(--ai-danger);
+        background: var(--ai-danger-soft);
     }
     .confirm-hist {
-        padding: 8px;
-        margin-bottom: 8px;
-        border: 1px solid var(--b3-theme-error);
-        border-radius: var(--b3-border-radius);
-        font-size: 11px;
-        line-height: 1.6;
+        margin-bottom: 10px;
+        padding: 10px;
+        border: 1px solid var(--ai-danger);
+        border-radius: var(--ai-r-md);
+        background: var(--ai-danger-soft);
+        font-size: 12px;
+        line-height: 1.55;
     }
     .confirm-hist-btns {
         display: flex;
         justify-content: flex-end;
         gap: 6px;
-        margin-top: 6px;
+        margin-top: 8px;
     }
     .confirm-hist-no,
     .confirm-hist-yes {
-        border: 1px solid var(--b3-border-color);
-        background: none;
-        border-radius: 4px;
-        padding: 3px 9px;
-        font-size: 11px;
-        cursor: pointer;
+        padding: 4px 10px;
+        border: 1px solid var(--ai-line);
+        border-radius: var(--ai-r-sm);
+        background: var(--ai-bg);
+        color: var(--ai-ink);
+        font-size: 12px;
         font-family: inherit;
+        cursor: pointer;
     }
     .confirm-hist-yes {
-        border-color: var(--b3-theme-error);
-        background: var(--b3-theme-error);
+        border-color: var(--ai-danger);
+        background: var(--ai-danger);
         color: #fff;
     }
     .hist-empty {
-        font-size: 11px;
-        line-height: 1.7;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.7;
-        padding: 6px 2px;
+        padding: 28px 12px;
+        text-align: center;
+        font-size: 12.5px;
+        color: var(--ai-muted);
     }
     .hist-item {
         display: flex;
         align-items: center;
-        border-radius: var(--b3-border-radius);
+        border-radius: var(--ai-r-md);
+        padding: 2px 4px;
     }
     .hist-item:hover {
-        background: var(--b3-theme-surface);
+        background: var(--ai-soft);
+    }
+    .hist-item.current {
+        background: var(--ai-accent-soft);
     }
     .hist-item.current .hist-title {
-        color: var(--b3-theme-primary);
+        color: var(--ai-accent);
+        font-weight: 600;
     }
     .hist-main {
         flex: 1;
+        min-width: 0;
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        padding: 6px;
+        padding: 7px 6px;
         border: none;
-        background: none;
-        cursor: pointer;
+        background: transparent;
+        color: var(--ai-ink);
+        font-size: 12.5px;
+        font-family: inherit;
         text-align: left;
-        color: var(--b3-theme-on-background);
-        font-size: 12px;
-        min-width: 0;
+        cursor: pointer;
     }
     .hist-title {
         overflow: hidden;
@@ -3268,238 +4301,32 @@
     }
     .hist-meta {
         flex-shrink: 0;
-        font-size: 10px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.6;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        color: var(--ai-muted);
     }
     .hist-del {
-        flex-shrink: 0;
-        width: 20px;
-        height: 20px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 26px;
+        height: 26px;
         border: none;
-        background: none;
-        color: var(--b3-theme-on-surface);
+        border-radius: var(--ai-r-sm);
+        background: transparent;
+        color: var(--ai-muted);
         cursor: pointer;
-        font-size: 14px;
-        line-height: 1;
-        border-radius: 4px;
-        opacity: 0.5;
+        flex-shrink: 0;
     }
     .hist-del:hover {
-        color: var(--b3-theme-error);
-        opacity: 1;
+        background: var(--ai-danger-soft);
+        color: var(--ai-danger);
     }
 
-    /* ---------- 输入区 ---------- */
-    .status {
-        padding: 6px 12px;
-        font-size: 11px;
-        color: var(--b3-theme-on-surface);
-        background: var(--b3-theme-surface);
-        border-top: 1px solid var(--b3-border-color);
-        word-break: break-all;
-        flex-shrink: 0;
-    }
-    .ctrl-bar {
-        display: flex;
-        align-items: center;
-        gap: 7px;
-        padding: 5px 12px;
-        border-top: 1px solid var(--b3-border-color);
-        background: var(--b3-theme-surface);
-        flex-shrink: 0;
-    }
-    .pill {
-        border: 1px solid var(--b3-border-color);
-        background: var(--b3-theme-background);
-        color: var(--b3-theme-on-surface);
-        font-size: 10px;
-        border-radius: 10px;
-        padding: 2px 9px;
-        cursor: pointer;
-        font-family: inherit;
-        white-space: nowrap;
-    }
-    .pill:hover {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
-    }
-    .pill.disabled {
-        opacity: 0.5;
-        cursor: default;
-    }
-    /* 当前生效的按钮给个淡底，一眼看出现在选的是哪档 */
-    .pill.on {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
-        background: var(--b3-theme-surface);
-    }
-    /* 模式开关用虚线边，和功能按钮区分开 */
-    .pill.mode {
-        border-style: dashed;
-        font-weight: 500;
-    }
-    /* 「图片」按钮：打开自动保存图片的文件夹 */
-    .pill.folder {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
-    }
-    .pill.folder:hover {
-        background: var(--b3-theme-surface);
-    }
-    .pill.upload {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
-    }
-    .pill.opt {
-        border-color: #d9a25c;
-        color: #b87413;
-    }
-    .pill.opt:hover {
-        border-color: #c8760a;
-        color: #c8760a;
-    }
-    .pill:disabled {
-        opacity: 0.5;
-        cursor: default;
-        border-color: var(--b3-border-color);
-        color: var(--b3-theme-on-surface);
-    }
-    /* 生图控制条：橙色底，和聊天的灰底区分开 */
-    .ctrl-bar.img {
-        background: rgba(224, 139, 45, 0.07);
-    }
-    /* 实际尺寸提示：排在控制条最右边 */
-    .px-hint {
-        font-size: 10px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.55;
-        white-space: nowrap;
-    }
-    .warn-size {
-        color: #b87413;
-        opacity: 0.9;
-    }
-
-    /* ---------- 控制条里的下拉菜单 ---------- */
-    .menu-anchor {
-        position: relative;
-        display: inline-flex;
-    }
-    .menu {
-        position: absolute;
-        bottom: 28px;
-        left: 0;
-        z-index: 25;
-        background: var(--b3-theme-background);
-        border: 1px solid var(--b3-border-color);
-        border-radius: 10px;
-        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
-        padding: 6px;
-        min-width: 150px;
-        max-height: 320px;
-        overflow-y: auto;
-    }
-    .menu.ratio-menu {
-        min-width: 232px;
-    }
-    .menu-title {
-        font-size: 10px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.7;
-        padding: 2px 6px 5px;
-    }
-    .menu-item {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        width: 100%;
-        border: none;
-        background: none;
-        text-align: left;
-        padding: 6px 8px;
-        border-radius: 6px;
-        font-size: 12px;
-        color: var(--b3-theme-on-background);
-        cursor: pointer;
-        font-family: inherit;
-    }
-    .menu-item:hover {
-        background: var(--b3-theme-surface);
-    }
-    .menu-item.active {
-        color: var(--b3-theme-primary);
-        font-weight: 600;
-    }
-    .menu-item .px {
-        margin-left: auto;
-        font-size: 10px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.65;
-        font-weight: 400;
-    }
-    .ratio-grid {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 2px;
-    }
-    .ratio-grid .menu-item {
-        padding: 5px 7px;
+    .tiny {
         font-size: 11.5px;
+        color: var(--ai-muted);
     }
-    .ratio-icon {
-        display: inline-block;
-        border: 1.5px solid currentColor;
-        border-radius: 2px;
-        opacity: 0.5;
-        flex-shrink: 0;
-        box-sizing: border-box;
-    }
-    .menu-foot {
-        margin-top: 4px;
-        padding: 5px 6px 2px;
-        border-top: 1px solid var(--b3-border-color);
-        font-size: 10px;
-        line-height: 1.6;
-        color: var(--b3-theme-on-surface);
-    }
-
-    /* 参考图预览条 */
-    .ref-bar {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        padding: 4px 12px;
-        font-size: 10.5px;
-        background: var(--b3-theme-surface);
-        border-top: 1px solid var(--b3-border-color);
-        flex-shrink: 0;
-    }
-    .ref-name {
-        color: var(--b3-theme-on-surface);
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        flex: 1;
-    }
-    .ref-err {
-        color: var(--b3-theme-error);
-        line-height: 1.5;
-    }
-    .ref-x {
-        border: none;
-        background: none;
-        color: var(--b3-theme-on-surface);
-        font-size: 14px;
-        line-height: 1;
-        cursor: pointer;
-        padding: 0 2px;
-        flex-shrink: 0;
-    }
-    .ref-x:hover {
-        color: var(--b3-theme-error);
-    }
-    /* 选文件用的 input 必须藏起来，但不能用 display:none —— 有的 WebView 里点不动 */
     .file-input {
         position: absolute;
         width: 1px;
@@ -3507,83 +4334,5 @@
         opacity: 0;
         pointer-events: none;
         left: -9999px;
-    }
-    .unbind {
-        border: 1px solid var(--b3-border-color);
-        background: transparent;
-        color: var(--b3-theme-on-surface);
-        font-size: 10px;
-        border-radius: 10px;
-        padding: 2px 9px;
-        cursor: pointer;
-        max-width: 160px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        font-family: inherit;
-    }
-    .unbind:hover {
-        border-color: var(--b3-theme-error);
-        color: var(--b3-theme-error);
-    }
-    .tiny {
-        font-size: 10px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.5;
-        white-space: nowrap;
-    }
-    .compose {
-        display: flex;
-        gap: 7px;
-        align-items: flex-end;
-        padding: 8px 12px 10px;
-        border-top: 1px solid var(--b3-border-color);
-        flex-shrink: 0;
-    }
-    /* 手机端：按钮放大、点击区域够大，软键盘弹出时也别把输入框顶没了 */
-    .compose.mobile textarea {
-        font-size: 16px; /* iOS 小于 16px 会触发自动放大，安卓也不会乱跳 */
-        min-height: 52px;
-    }
-    .compose.mobile button.primary,
-    .compose.mobile button.danger {
-        padding: 12px 18px;
-        font-size: 14px;
-        min-width: 64px;
-    }
-    textarea {
-        flex: 1;
-        box-sizing: border-box;
-        resize: vertical;
-        padding: 7px 9px;
-        border: 1px solid var(--b3-border-color);
-        border-radius: var(--b3-border-radius);
-        background: var(--b3-theme-background);
-        color: var(--b3-theme-on-background);
-        font-size: 13px;
-        font-family: inherit;
-        line-height: 1.6;
-        min-height: 38px;
-    }
-    textarea:focus {
-        outline: none;
-        border-color: var(--b3-theme-primary);
-    }
-    button.primary,
-    button.danger {
-        padding: 7px 16px;
-        border: none;
-        border-radius: var(--b3-border-radius);
-        cursor: pointer;
-        font-size: 13px;
-        flex-shrink: 0;
-    }
-    button.primary {
-        background: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
-    }
-    button.danger {
-        background: var(--b3-theme-error);
-        color: #fff;
     }
 </style>

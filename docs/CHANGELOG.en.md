@@ -2,7 +2,41 @@
 
 Written in terms of what the user can feel, not code detail (that lives in `ARCHITECTURE.en.md`).
 
-Current version: **1.4.0** ｜ [中文版](CHANGELOG.md)
+Current version: **1.5.0** ｜ [中文版](CHANGELOG.md)
+
+---
+
+## v1.5.0
+
+**Theme: refined native UI layout, one-click SiYuan note integration, Vision chat, and full-stack security & protocol hardening.**
+
+### New: Closed Loop with SiYuan Notes
+
+- **Write text replies back to notes**: Every assistant message now offers **Insert into note** (at cursor when active, otherwise `appendBlock`) and **Save as new note**.
+- **Insert generated images into notes**: Image cards add **Insert into note**, uploading through `/api/asset/upload` into SiYuan `assets/` and inserting standard Markdown links on both desktop and mobile.
+- **Explicit context quoting**: A **`Quote ▾`** menu in the chat composer lets you attach the editor selection or current doc Markdown with an estimated token count (removable, sent only on demand).
+- **Nested context menu**: Right-click menu items are grouped under an **`AI Generate`** submenu and pass selected editor text straight into the panel or template.
+
+### New: Vision Chat Support
+
+- **`Quote ▾ → Attach image (Vision)`** attaches PNG/JPG/WEBP images in chat mode across OpenAI (`image_url`), Anthropic (`image` base64), and Gemini (`inlineData`). Images are never stored in `sessions.json`.
+
+### Improved: Refined UI & Layout (Scheme A)
+
+- **Calmer main panel**: Removed the persistent top template bar and redundant status banners; moved the compact MCP status bar above the composer; centered the empty state with quick template buttons.
+- **Unified composer shell**: Borderless auto-growing textarea with a `Chat | Image` segmented switch; image controls (`Image folder / Upload / 2K / 16:9 / Polish`) expand only in image mode, avoiding overflow in the 400px dock.
+- **Full-height drawers & master-detail settings**: Settings, Templates, MCP, and History cover the full panel height; Settings splits into **`APIs & Models`** and **`Parameters`** tabs with an API key visibility toggle and clean row-based model management (`⋯` overflow menu).
+- **Theme & polish**: Scoped `--ai-*` tokens adapt to light and dark themes; removed sub-11px text and clashing amber colors; unified `Edit / Delete` labels, SVG icons, and inline delete confirms across Templates and MCP.
+
+### Fixed: Security, Reliability & Protocol Compatibility
+
+- **Desktop error propagation & UTF-8 flush**: `streamViaNative` buffers non-2xx bodies (up to 2KB) before finishing so `errors.ts` rules trigger; `streamViaFetch` flushes trailing `TextDecoder` bytes.
+- **Mobile image download guard**: The kernel forwardProxy channel rejects binary `image/*` responses instead of corrupting them via UTF-8 decoding.
+- **Path traversal & XSS defense**: `safeImageRel()` enforces single-level `images/` paths; `sanitizeHtml` uses a `DOMParser` allowlist sanitizer.
+- **MCP write confirmation & leak fixes**: Wired `isWriteLike()` inline confirmation (`Allow once / Reject`); fixed timer leaks in `mcp-sse.ts` and guarded `error` callbacks with `isCurrent()` in `mcp-stdio.ts`.
+- **Persistence & cross-platform**: Added `flushSettings()` on unload/visibility change; surfaced `saveData` errors; removed hardcoded `192.168.1.8` default URL; `isWindowsHost()` checks drive letters before UA strings; `migrate.ts` reuses `SIZES`/`RATIOS`; `tokens.ts` estimates CJK/ASCII separately.
+- **Protocol & image fixes**: Encoded Gemini model names, merged consecutive `user` turns, omitted `thinkingConfig` on `off`; used `max_completion_tokens` for OpenAI `o*`/`gpt-5`; flagged malformed tool JSON via `argsError`; escaped multipart filenames and added collision-proof suffixes; auto-retried image requests without `response_format` on 400; transcoded non-PNG clipboard fallbacks with `<canvas>`; pruned stale `refThumbs`.
+- **Tests**: Made `panel-realpath.test.mjs` cross-platform using `os.tmpdir()`, added `hardening-and-bridge.test.mjs` (**51 test files / 1524 assertions passing**).
 
 ---
 

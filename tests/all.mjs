@@ -58,6 +58,7 @@ const files = [
     "sessions.test.mjs",
     "sessions-flow.test.mjs",
     "tool-messages.test.mjs",
+    "hardening-and-bridge.test.mjs",
 ];
 
 let failed = 0;

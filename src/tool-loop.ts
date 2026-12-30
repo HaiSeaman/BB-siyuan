@@ -19,6 +19,8 @@ export interface ModelToolCall {
     id: string;
     name: string;
     args: Record<string, unknown>;
+    /** 参数 JSON 损坏时跳过执行并把错误回灌给模型 */
+    argsError?: string;
 }
 
 export interface ModelReply {
@@ -95,13 +97,18 @@ export async function runToolLoop(opts: ToolLoopOptions): Promise<ToolLoopResult
 
             toolCallCount++;
             let resultText = "";
-            try {
-                resultText = await opts.execTool(call.name, call.args || {});
-            } catch (e: any) {
-                const msg = String(e?.message || e);
-                toolErrors.push(msg);
-                // 关键：把错误当成结果回给模型，让它自己判断要不要换个办法
-                resultText = "[工具执行失败] " + msg;
+            if (call.argsError) {
+                toolErrors.push(call.argsError);
+                resultText = "[工具参数无效，未执行] " + call.argsError;
+            } else {
+                try {
+                    resultText = await opts.execTool(call.name, call.args || {});
+                } catch (e: any) {
+                    const msg = String(e?.message || e);
+                    toolErrors.push(msg);
+                    // 关键：把错误当成结果回给模型，让它自己判断要不要换个办法
+                    resultText = "[工具执行失败] " + msg;
+                }
             }
 
             messages.push({

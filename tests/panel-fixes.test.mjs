@@ -151,56 +151,52 @@ console.log("【问题3】用 gemini-3.1-flash-image 打开面板：");
     panel.$destroy();
 }
 
-console.log("【问题1】4 个按钮一个不少，且在思考右边：");
+console.log("【问题1】生图模式 4 个按钮顺序正确，对话模式清爽分流（方案 A）：");
 {
     const { panel, $, $$, byText } = await mountFresh(ownerProps());
 
-    const bar = $(".ctrl-bar");
-    ok("控制条存在", !!bar);
+    ok("控制条存在", !!$(".ctrl-bar.img"));
+    ok("有「图库目录」按钮", !!byText(".ctrl-bar.img .pill", "图库目录"));
 
-    const pillTexts = $$(".ctrl-bar .pill").map((p) => (p.textContent || "").trim());
+    const pillTexts = $$(".composer-shell.img .compose-tools .pill").map((p) => (p.textContent || "").trim());
     ok("有「上传」", pillTexts.some((t) => t === "上传"), JSON.stringify(pillTexts));
     ok("有大小档位（2K）", pillTexts.some((t) => t.startsWith("2K")), JSON.stringify(pillTexts));
     ok("有尺寸比例（16:9）", pillTexts.some((t) => t.startsWith("16:9")), JSON.stringify(pillTexts));
     ok("有「优化」", pillTexts.some((t) => t === "优化"), JSON.stringify(pillTexts));
 
-    // 位置：DOM 顺序必须是 思考 → ... → 上传 → 大小 → 尺寸 → 优化
-    const order = $$(".ctrl-bar > *").map((e) => (e.textContent || "").trim());
-    const isz = order.findIndex((t) => t.startsWith("思考") || t.includes("不支持思考"));
-    const iup = order.findIndex((t) => t === "上传");
-    const isize = order.findIndex((t) => t.startsWith("2K"));
-    const iratio = order.findIndex((t) => t.startsWith("16:9"));
-    const iopt = order.findIndex((t) => t === "优化");
-    ok("思考档位在最前面", isz === 0, JSON.stringify(order));
-    ok("上传在思考的右边", iup > isz, JSON.stringify(order));
-    ok("顺序是 上传 → 大小 → 尺寸 → 优化", iup < isize && isize < iratio && iratio < iopt, JSON.stringify(order));
+    const iup = pillTexts.findIndex((t) => t === "上传");
+    const isize = pillTexts.findIndex((t) => t.startsWith("2K"));
+    const iratio = pillTexts.findIndex((t) => t.startsWith("16:9"));
+    const iopt = pillTexts.findIndex((t) => t === "优化");
+    ok("顺序是 上传 → 大小 → 尺寸 → 优化", iup === 0 && iup < isize && isize < iratio && iratio < iopt, JSON.stringify(pillTexts));
 
-    // 对话模式（切回聊天模型）下按钮也要在
+    // 对话模式（方案 A）：生图参数收起，保留简洁模式切换与思考档位
     const chatProps = ownerProps({ activeApiId: "default" });
     chatProps.initialSettings = { ...chatProps.initialSettings, apis: chatProps.initialSettings.apis.map((a) => (a.id === "default" ? { ...a, model: "glm-5.3" } : a)) };
     const c = await mountFresh(chatProps);
-    const chatPills = c.$$(".ctrl-bar .pill").map((p) => (p.textContent || "").trim());
-    ok("对话模式下 4 个按钮也在", chatPills.some((t) => t === "上传") && chatPills.some((t) => t.startsWith("2K")) && chatPills.some((t) => t.startsWith("16:9")) && chatPills.some((t) => t === "优化"), JSON.stringify(chatPills));
-    ok("对话模式显示「🎨 生图」按钮", chatPills.some((t) => t.includes("生图")), JSON.stringify(chatPills));
+    const chatModeTabs = c.$$(".ctrl-bar .mode-tab").map((p) => (p.textContent || "").trim());
+    const chatTools = c.$$(".composer-shell .compose-tools .pill").map((p) => (p.textContent || "").trim());
+    ok("对话模式有「对话 / 生图」分段切换", chatModeTabs.includes("对话") && chatModeTabs.includes("生图"), JSON.stringify(chatModeTabs));
+    ok("对话模式保留思考档位且收起生图参数", chatTools.some((t) => t.startsWith("思考") || t.includes("不支持思考")) && !chatTools.includes("上传"), JSON.stringify(chatTools));
     c.panel.$destroy();
 
     panel.$destroy();
 }
 
-console.log("【问题3】在对话模式下点「🎨 生图」：");
+console.log("【问题3】在对话模式下点「生图」：");
 {
     const props = ownerProps({ activeApiId: "default" });
     props.initialSettings = { ...props.initialSettings, apis: props.initialSettings.apis.map((a) => (a.id === "default" ? { ...a, model: "glm-5.3" } : a)) };
     const { panel, $, byText, click } = await mountFresh(props);
 
     ok("开始是对话模式", !$(".img-banner"));
-    click(byText(".ctrl-bar .pill", "生图"));
+    click(byText(".ctrl-bar .mode-tab", "生图"));
     await tick2();
 
     ok("切到了生图模式", !!$(".img-banner"), "点完还是对话模式");
     ok("模型切成了画图模型", ($(".model-btn")?.textContent || "").includes("gemini-3.1-flash-image"), $(".model-btn")?.textContent);
     ok("没有报「没有画图模型」", !/还没有画图模型/.test($(".status")?.textContent || ""), $(".status")?.textContent);
-    ok("4 个按钮还在", !!($(".ctrl-bar") && byText(".ctrl-bar .pill", "上传")), "按钮丢了");
+    ok("4 个按钮展开", !!($(".composer-shell.img") && byText(".composer-shell.img .pill", "上传")), "按钮丢了");
     panel.$destroy();
 }
 
@@ -228,8 +224,9 @@ console.log("【问题2】图片底下的两个按钮：");
 
     ok("图片卡片出现了", !!$(".img-card"));
     const btns = $$(".img-card .img-actions button").map((b) => (b.textContent || "").trim());
-    ok("图片底下正好两个按钮", btns.length === 2, JSON.stringify(btns));
+    ok("图片底下正好三个按钮", btns.length === 3, JSON.stringify(btns));
     ok("有「复制图片」", btns.includes("复制图片"), JSON.stringify(btns));
+    ok("有「插入笔记」", btns.includes("插入笔记"), JSON.stringify(btns));
     ok("有「保存到电脑」", btns.includes("保存到电脑"), JSON.stringify(btns));
 
     // 点保存不能崩
@@ -251,7 +248,7 @@ console.log("【兜底】名字认不出来时手动标记：");
     });
     const { panel, $, byText } = await mountFresh(props);
     ok("标记过的模型也进生图模式", !!$(".img-banner"), "没进生图模式");
-    ok("4 个按钮在", !!byText(".ctrl-bar .pill", "上传"));
+    ok("4 个按钮在", !!byText(".composer-shell.img .pill", "上传"));
     panel.$destroy();
 }
 

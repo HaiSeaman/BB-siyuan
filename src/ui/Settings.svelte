@@ -42,15 +42,54 @@
     // 整个设置面板就崩了（表现为打开设置什么都没反应）。
     $: canThink = supportsThinking(currentModel($settings));
 
-    /** 哪张卡片是展开的；null 表示全部收起 */
+    /** 当前顶层 Tab：API 与模型 / 对话参数 */
+    let activeTab: "apis" | "params" = "apis";
+    /** 哪套 API 正在详情页编辑；空字符串表示列表页 */
     let openId = "";
     /** 每张卡片的测试/拉取状态，用 id 分开存，避免互相串 */
     let testing: Record<string, boolean> = {};
     let testResult: Record<string, string> = {};
     let pulling: Record<string, boolean> = {};
     let newModelText: Record<string, string> = {};
+    let showKey: Record<string, boolean> = {};
+    let openMenuKey = "";
     let confirmDropApiId = "";
     let confirmClearMap: Record<string, { drop: number; tail: string }> = {};
+
+    $: openApi = openId ? cfg.apis.find((a) => a.id === openId) || null : null;
+
+    function shortHost(url: string): string {
+        const raw = String(url || "").trim();
+        if (!raw) return "未填地址";
+        return raw
+            .replace(/^https?:\/\//i, "")
+            .replace(/\/(chat\/completions|messages|models)\/?$/i, "")
+            .replace(/\/v\d+[a-z]*\/?$/i, "")
+            .replace(/\/+$/, "");
+    }
+
+    function toggleKey(id: string) {
+        showKey = { ...showKey, [id]: !showKey[id] };
+    }
+
+    function toggleModelMenu(apiId: string, model: string) {
+        const key = `${apiId}::${model}`;
+        openMenuKey = openMenuKey === key ? "" : key;
+    }
+
+    function closeMenus(e: MouseEvent) {
+        if (!openMenuKey) return;
+        const t = e.target as HTMLElement | null;
+        if (t?.closest?.(".chip-more-wrap")) return;
+        openMenuKey = "";
+    }
+
+    function onSettingsKeydown(e: KeyboardEvent) {
+        if (e.key === "Escape" && openMenuKey) {
+            openMenuKey = "";
+            e.preventDefault();
+        }
+    }
 
     /** 当前选中的模型名；入参给 store 值，别读可能还没就绪的 cfg */
     function currentModel(s = $settings): string {
@@ -110,6 +149,7 @@
             return;
         }
         confirmDropApiId = "";
+        if (openId === id) openId = "";
         const next = latest.apis.filter((a) => a.id !== id);
         const activeApiId = latest.activeApiId === id ? next[0].id : latest.activeApiId;
         updateSettingsWith((s) => ({ ...s, apis: next, activeApiId }), (s) => persist(s));
@@ -147,6 +187,7 @@
 
     /** 把某个模型标记/取消标记成画图模型 */
     function toggleManualImage(apiId: string, name: string) {
+        openMenuKey = "";
         const on = manualImage.includes(name);
         updateSettingsWith(
             (s) => {
@@ -212,6 +253,7 @@
     }
 
     function removeModel(id: string, model: string) {
+        openMenuKey = "";
         updateApiWith(id, (api) => {
             const models = api.models.filter((m) => m !== model);
             // 删掉的正好是当前模型：退回下一个能聊天的，别留不存在的名字、
@@ -303,6 +345,7 @@
     }
 
     function confirmClearModels(id: string) {
+        openMenuKey = "";
         cancelClearModels(id);
         const plan = clearModelsPlan(id);
         if ("error" in plan) {
@@ -465,679 +508,1003 @@
     }
 </script>
 
-<div class="panel">
-    <div class="head">
-        <span>API 与模型</span>
-        <button class="add-api" on:click={addApi}>+ 添加 API</button>
+<svelte:window on:click={closeMenus} on:keydown={onSettingsKeydown} />
+
+<div class="settings">
+    <div class="tabs" role="tablist" aria-label="设置分类">
+        <button
+            class="tab"
+            class:active={activeTab === "apis"}
+            role="tab"
+            aria-selected={activeTab === "apis"}
+            on:click={() => { activeTab = "apis"; openMenuKey = ""; }}
+        >API 与模型</button>
+        <button
+            class="tab"
+            class:active={activeTab === "params"}
+            role="tab"
+            aria-selected={activeTab === "params"}
+            on:click={() => { activeTab = "params"; openMenuKey = ""; }}
+        >对话参数</button>
     </div>
-    <small class="hint">写 2–3 套常用的就行。面板顶栏的模型名可以直接切，不用每次进来改。</small>
 
-    {#each cfg.apis as api (api.id)}
-        <div class="api-card" class:active={api.id === cfg.activeApiId}>
-            <div class="card-top">
-                <span class="dot" class:ok={api.id === cfg.activeApiId}></span>
-                <input
-                    class="card-name"
-                    value={api.name}
-                    placeholder="给这套起个名，比如中转站A"
-                    on:input={(e) => patchApi(api.id, { name: e.currentTarget.value })}
-                />
-                {#if api.id === cfg.activeApiId}
-                    <span class="tag">当前使用</span>
-                {:else}
-                    <button class="card-btn" on:click={() => useApi(api.id)}>设为当前</button>
-                {/if}
-                {#if confirmDropApiId === api.id}
-                    <button class="card-del confirm" on:click={() => removeApi(api.id)}>确认删</button>
-                    <button class="card-btn" on:click={() => (confirmDropApiId = "")}>取消</button>
-                {:else}
-                    <button class="card-del" on:click={() => removeApi(api.id)} title="删除这套 API">删除</button>
-                {/if}
-            </div>
-
-            {#if openId === api.id}
-                <div class="seg">
-                    {#each PROTOCOLS as p}
-                        <button
-                            class:active={api.protocol === p.value}
-                            on:click={() => patchApi(api.id, { protocol: p.value })}
-                        >{p.label}</button>
-                    {/each}
-                </div>
-                <small class="seg-hint">{PROTOCOLS.find((p) => p.value === api.protocol)?.hint}</small>
-
-                <label class="f">
-                    <span>接口地址</span>
-                    <input
-                        value={api.baseURL}
-                        placeholder="http://192.168.1.8:17864/v1"
-                        on:input={(e) => patchApi(api.id, { baseURL: e.currentTarget.value })}
-                    />
-                </label>
-
-                <label class="f">
-                    <span>API Key</span>
-                    <input
-                        type="password"
-                        value={api.apiKey}
-                        placeholder="ck_..."
-                        on:input={(e) => patchApi(api.id, { apiKey: e.currentTarget.value })}
-                    />
-                </label>
-
-                <div class="f">
-                    <div class="model-head">
-                        <span>这个 API 的模型（{api.models.length}）</span>
-                        {#if api.models.length > 1}
-                            <button class="clear-all" on:click={() => clearModels(api.id)} title="清掉没选中的模型，只留当前选中的那个">
-                                清除其他模型
-                            </button>
+    <div class="tab-body">
+        {#if activeTab === "apis"}
+            {#if openApi}
+                {@const api = openApi}
+                <div class="api-card active editing">
+                    <div class="detail-head">
+                        <button class="back-btn" on:click={() => { openId = ""; openMenuKey = ""; confirmDropApiId = ""; }}>
+                            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M10 3.5 5.5 8 10 12.5" />
+                            </svg>
+                            返回列表
+                        </button>
+                        <span class="grow"></span>
+                        {#if api.id === cfg.activeApiId}
+                            <span class="tag">当前使用</span>
+                        {:else}
+                            <button class="card-btn" on:click={() => useApi(api.id)}>设为当前</button>
                         {/if}
                     </div>
-                    {#if confirmClearMap[api.id]}
-                        <div class="confirm-bar">
-                            <span>清除 {confirmClearMap[api.id].drop} 个没勾选的模型{confirmClearMap[api.id].tail}？</span>
-                            <button class="confirm-yes" on:click={() => confirmClearModels(api.id)}>确认清除</button>
-                            <button class="confirm-no" on:click={() => cancelClearModels(api.id)}>取消</button>
-                        </div>
-                    {/if}
-                    {#if chatModelsOf(api).length}
-                        <div class="group-label">聊天模型 <em>（优化提示词也用这一组）</em></div>
-                        <div class="model-list">
-                            {#each chatModelsOf(api) as m}
-                                <span class="model-chip" class:active={api.model === m} class:unpicked={!isPicked(api, m)}>
-                                    <button
-                                        class="chip-pick"
-                                        class:on={isPicked(api, m)}
-                                        on:click={() => pickToggle(api.id, m)}
-                                        title={isPicked(api, m) ? "已勾选：会出现在顶栏的切换列表里。点一下取消" : "点一下勾选，它就会出现在顶栏的切换列表里"}
-                                    >{isPicked(api, m) ? "✓" : ""}</button>
-                                    <button
-                                        class="chip-name"
-                                        on:click={() => pickModel(api.id, m)}
-                                        title="点一下，切换到这个模型"
-                                    >{m}</button>
-                                    <button
-                                        class="chip-mark"
-                                        on:click={() => toggleManualImage(api.id, m)}
-                                        title={manualImage.includes(m) ? "取消「画图」标记，改回当聊天模型" : "它其实是画图模型？点这里标记"}
-                                    >{manualImage.includes(m) ? "✓画图" : "标为画图"}</button>
-                                    <button class="chip-x" on:click={() => removeModel(api.id, m)} title="删掉这个模型">×</button>
-                                </span>
-                            {/each}
-                        </div>
-                    {/if}
-                    {#if imageModelsOf(api).length}
-                        <div class="group-label image">画图模型 <em>（在面板里选它就会切到生图模式）</em></div>
-                        <div class="model-list">
-                            {#each imageModelsOf(api) as m}
-                                <span class="model-chip image" class:active={api.model === m} class:unpicked={!isPicked(api, m)}>
-                                    <button
-                                        class="chip-pick"
-                                        class:on={isPicked(api, m)}
-                                        on:click={() => pickToggle(api.id, m)}
-                                        title={isPicked(api, m) ? "已勾选：会出现在顶栏的切换列表里。点一下取消" : "点一下勾选，它就会出现在顶栏的切换列表里"}
-                                    >{isPicked(api, m) ? "✓" : ""}</button>
-                                    <button
-                                        class="chip-name"
-                                        on:click={() => pickModel(api.id, m)}
-                                        title="点一下，切换到这个画图模型"
-                                    >{m}</button>
-                                    <button
-                                        class="chip-mark"
-                                        on:click={() => toggleManualImage(api.id, m)}
-                                        title={manualImage.includes(m) ? "取消「画图」标记" : "它本来就是画图模型（名字认出来的），也能手动标记"}
-                                    >{manualImage.includes(m) ? "✓画图" : "画图"}</button>
-                                    <button class="chip-x" on:click={() => removeModel(api.id, m)} title="删掉这个模型">×</button>
-                                </span>
-                            {/each}
-                        </div>
-                    {/if}
-                    {#if deadModelsOf(api).length}
-                        <div class="group-label dead">用不了的模型 <em>（嵌入、语音这类，选了一发就报错）</em></div>
-                        <div class="model-list">
-                            {#each deadModelsOf(api) as m}
-                                <span class="model-chip bad" class:active={api.model === m}>
-                                    <button
-                                        class="chip-pick"
-                                        class:on={isPicked(api, m)}
-                                        on:click={() => pickToggle(api.id, m)}
-                                        title="勾选后也会出现在顶栏"
-                                    >{isPicked(api, m) ? "✓" : ""}</button>
-                                    <button
-                                        class="chip-name"
-                                        on:click={() => pickModel(api.id, m)}
-                                        title="这类模型不能聊天，也不能生图"
-                                    >{m}</button>
-                                    <button
-                                        class="chip-mark"
-                                        on:click={() => toggleManualImage(api.id, m)}
-                                        title="名字没认出来但它其实是画图模型？点这里手动标记"
-                                    >标为画图</button>
-                                    <button class="chip-x" on:click={() => removeModel(api.id, m)} title="删掉这个模型">×</button>
-                                </span>
-                            {/each}
-                        </div>
-                    {/if}
-                    {#if api.models.length === 0}
-                        <div class="model-list"><span class="none">还没有模型</span></div>
-                    {/if}
-                    <div class="model-add">
+
+                    <label class="f">
+                        <span>服务名称</span>
                         <input
-                            value={newModelText[api.id] || ""}
-                            placeholder="输入模型名，例如 glm-5.3 或 gpt-image-1"
-                            on:input={(e) => (newModelText = { ...newModelText, [api.id]: e.currentTarget.value })}
-                            on:keydown={(e) => { if (e.key === "Enter") { e.preventDefault(); addModel(api.id); } }}
+                            class="card-name"
+                            value={api.name}
+                            placeholder="例如：中转站 A、官方接口"
+                            on:input={(e) => patchApi(api.id, { name: e.currentTarget.value })}
                         />
-                        <button on:click={() => addModel(api.id)}>添加</button>
-                        <button class="pull" on:click={() => pullModels(api)} disabled={pulling[api.id]}>
-                            {pulling[api.id] ? "拉取中…" : "从接口拉取"}
-                        </button>
+                    </label>
+
+                    <div class="f">
+                        <span>接口协议</span>
+                        <div class="seg">
+                            {#each PROTOCOLS as p}
+                                <button
+                                    class:active={api.protocol === p.value}
+                                    on:click={() => patchApi(api.id, { protocol: p.value })}
+                                >{p.label}</button>
+                            {/each}
+                        </div>
+                        <small class="seg-hint">{PROTOCOLS.find((p) => p.value === api.protocol)?.hint}</small>
                     </div>
-                    <small>
-                        <b>勾选框 = 这个模型要不要出现在顶栏的切换列表里。</b>
-                        可以勾多个，勾几个顶栏就显示几个；没勾的名字会变淡。
-                        点模型名 = 立刻切到它（正在用的那个不能取消勾选）。
-                        × 删掉单个；「清除其他模型」只清没在用的。
-                        聊天模型和画图模型可以放在同一张卡里，它们共用地址和密钥。
-                        灰底的是嵌入/语音模型，聊不了天也画不了图。
-                    </small>
-                </div>
 
-                <div class="card-foot">
-                    <button class="test" on:click={() => testConn(api)} disabled={testing[api.id]}>
-                        {testing[api.id] ? "测试中…" : "测试这个 API"}
-                    </button>
-                    <span class="grow"></span>
-                    <button class="collapse" on:click={() => (openId = "")}>收起</button>
+                    <label class="f">
+                        <span>接口地址</span>
+                        <input
+                            value={api.baseURL}
+                            placeholder="http://192.168.1.8:17864/v1"
+                            on:input={(e) => patchApi(api.id, { baseURL: e.currentTarget.value })}
+                        />
+                    </label>
+
+                    <div class="f">
+                        <label for="api-key-{api.id}" class="f-label">API Key</label>
+                        <div class="key-wrap">
+                            <input
+                                id="api-key-{api.id}"
+                                type={showKey[api.id] ? "text" : "password"}
+                                value={api.apiKey}
+                                placeholder="sk-..."
+                                on:input={(e) => patchApi(api.id, { apiKey: e.currentTarget.value })}
+                            />
+                            <button
+                                class="eye-btn"
+                                type="button"
+                                on:click={() => toggleKey(api.id)}
+                                title={showKey[api.id] ? "隐藏密钥" : "显示密钥"}
+                                aria-label={showKey[api.id] ? "隐藏密钥" : "显示密钥"}
+                            >
+                                {#if showKey[api.id]}
+                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <path d="M17.94 17.94A10.94 10.94 0 0 1 12 20c-7 0-11-8-11-8a21.8 21.8 0 0 1 5.06-5.94" />
+                                        <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a21.8 21.8 0 0 1-2.16 3.19" />
+                                        <line x1="1" y1="1" x2="23" y2="23" />
+                                    </svg>
+                                {:else}
+                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8Z" />
+                                        <circle cx="12" cy="12" r="3" />
+                                    </svg>
+                                {/if}
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="f model-section">
+                        <div class="model-head">
+                            <span>模型（{api.models.length}）</span>
+                            {#if api.models.length > 1}
+                                <button class="clear-all" on:click={() => clearModels(api.id)} title="清掉未勾选、非画图且未在使用的模型">
+                                    清除其他模型
+                                </button>
+                            {/if}
+                        </div>
+
+                        {#if confirmClearMap[api.id]}
+                            <div class="confirm-bar">
+                                <span>清除 {confirmClearMap[api.id].drop} 个未勾选的模型{confirmClearMap[api.id].tail}？</span>
+                                <div class="confirm-btns">
+                                    <button class="confirm-no" on:click={() => cancelClearModels(api.id)}>取消</button>
+                                    <button class="confirm-yes" on:click={() => confirmClearModels(api.id)}>确认清除</button>
+                                </div>
+                            </div>
+                        {/if}
+
+                        {#if api.models.length === 0}
+                            <div class="model-empty">还没有模型，手动输入或点「从接口拉取」。</div>
+                        {:else}
+                            {#if chatModelsOf(api).length}
+                                <div class="group-label">聊天模型</div>
+                                <div class="model-table">
+                                    {#each chatModelsOf(api) as m}
+                                        {@const menuKey = `${api.id}::${m}`}
+                                        <div class="model-chip" class:active={api.model === m} class:unpicked={!isPicked(api, m)}>
+                                            <button
+                                                class="chip-pick"
+                                                class:on={isPicked(api, m)}
+                                                on:click={() => pickToggle(api.id, m)}
+                                                title={isPicked(api, m) ? "会出现在顶栏切换菜单，点此取消" : "点此勾选到顶栏切换菜单"}
+                                                aria-label={isPicked(api, m) ? `取消勾选 ${m}` : `勾选 ${m}`}
+                                            >
+                                                <span class="pick-box">
+                                                    {#if isPicked(api, m)}
+                                                        <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5l6-7" /></svg>
+                                                    {/if}
+                                                </span>
+                                            </button>
+                                            <button
+                                                class="chip-name"
+                                                on:click={() => pickModel(api.id, m)}
+                                                title="点击切换到此模型"
+                                            >{m}</button>
+                                            <span class="chip-kind">聊天</span>
+                                            <div class="chip-more-wrap">
+                                                <button
+                                                    class="chip-more"
+                                                    on:click|stopPropagation={() => toggleModelMenu(api.id, m)}
+                                                    title="更多操作"
+                                                    aria-label={`${m} 更多操作`}
+                                                >
+                                                    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                                                        <circle cx="3.5" cy="8" r="1.2" /><circle cx="8" cy="8" r="1.2" /><circle cx="12.5" cy="8" r="1.2" />
+                                                    </svg>
+                                                </button>
+                                                {#if openMenuKey === menuKey}
+                                                    <div class="chip-menu">
+                                                        <button class="chip-mark" on:click={() => toggleManualImage(api.id, m)}>
+                                                            {manualImage.includes(m) ? "取消画图标记" : "标为画图"}
+                                                        </button>
+                                                        <button class="chip-x" on:click={() => removeModel(api.id, m)}>删除模型</button>
+                                                    </div>
+                                                {/if}
+                                            </div>
+                                        </div>
+                                    {/each}
+                                </div>
+                            {/if}
+
+                            {#if imageModelsOf(api).length}
+                                <div class="group-label image">画图模型</div>
+                                <div class="model-table">
+                                    {#each imageModelsOf(api) as m}
+                                        {@const menuKey = `${api.id}::${m}`}
+                                        <div class="model-chip image" class:active={api.model === m} class:unpicked={!isPicked(api, m)}>
+                                            <button
+                                                class="chip-pick"
+                                                class:on={isPicked(api, m)}
+                                                on:click={() => pickToggle(api.id, m)}
+                                                title={isPicked(api, m) ? "会出现在顶栏切换菜单，点此取消" : "点此勾选到顶栏切换菜单"}
+                                                aria-label={isPicked(api, m) ? `取消勾选 ${m}` : `勾选 ${m}`}
+                                            >
+                                                <span class="pick-box">
+                                                    {#if isPicked(api, m)}
+                                                        <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5l6-7" /></svg>
+                                                    {/if}
+                                                </span>
+                                            </button>
+                                            <button
+                                                class="chip-name"
+                                                on:click={() => pickModel(api.id, m)}
+                                                title="点击切换到此画图模型"
+                                            >{m}</button>
+                                            <span class="chip-kind image">画图</span>
+                                            <div class="chip-more-wrap">
+                                                <button
+                                                    class="chip-more"
+                                                    on:click|stopPropagation={() => toggleModelMenu(api.id, m)}
+                                                    title="更多操作"
+                                                    aria-label={`${m} 更多操作`}
+                                                >
+                                                    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                                                        <circle cx="3.5" cy="8" r="1.2" /><circle cx="8" cy="8" r="1.2" /><circle cx="12.5" cy="8" r="1.2" />
+                                                    </svg>
+                                                </button>
+                                                {#if openMenuKey === menuKey}
+                                                    <div class="chip-menu">
+                                                        <button class="chip-mark" on:click={() => toggleManualImage(api.id, m)}>
+                                                            {manualImage.includes(m) ? "改回聊天模型" : "手动标记画图"}
+                                                        </button>
+                                                        <button class="chip-x" on:click={() => removeModel(api.id, m)}>删除模型</button>
+                                                    </div>
+                                                {/if}
+                                            </div>
+                                        </div>
+                                    {/each}
+                                </div>
+                            {/if}
+
+                            {#if deadModelsOf(api).length}
+                                <div class="group-label dead">不可用模型</div>
+                                <div class="model-table">
+                                    {#each deadModelsOf(api) as m}
+                                        {@const menuKey = `${api.id}::${m}`}
+                                        <div class="model-chip bad" class:active={api.model === m}>
+                                            <button
+                                                class="chip-pick"
+                                                class:on={isPicked(api, m)}
+                                                on:click={() => pickToggle(api.id, m)}
+                                                title="勾选后也会出现在顶栏"
+                                                aria-label={isPicked(api, m) ? `取消勾选 ${m}` : `勾选 ${m}`}
+                                            >
+                                                <span class="pick-box">
+                                                    {#if isPicked(api, m)}
+                                                        <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5l6-7" /></svg>
+                                                    {/if}
+                                                </span>
+                                            </button>
+                                            <button
+                                                class="chip-name"
+                                                on:click={() => pickModel(api.id, m)}
+                                                title="嵌入/语音模型不能聊天或生图"
+                                            >{m}</button>
+                                            <span class="chip-kind">不可用</span>
+                                            <div class="chip-more-wrap">
+                                                <button
+                                                    class="chip-more"
+                                                    on:click|stopPropagation={() => toggleModelMenu(api.id, m)}
+                                                    title="更多操作"
+                                                    aria-label={`${m} 更多操作`}
+                                                >
+                                                    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                                                        <circle cx="3.5" cy="8" r="1.2" /><circle cx="8" cy="8" r="1.2" /><circle cx="12.5" cy="8" r="1.2" />
+                                                    </svg>
+                                                </button>
+                                                {#if openMenuKey === menuKey}
+                                                    <div class="chip-menu">
+                                                        <button class="chip-mark" on:click={() => toggleManualImage(api.id, m)}>标为画图</button>
+                                                        <button class="chip-x" on:click={() => removeModel(api.id, m)}>删除模型</button>
+                                                    </div>
+                                                {/if}
+                                            </div>
+                                        </div>
+                                    {/each}
+                                </div>
+                            {/if}
+                        {/if}
+
+                        <div class="model-add">
+                            <input
+                                value={newModelText[api.id] || ""}
+                                placeholder="输入模型名，例如 gpt-image-1"
+                                on:input={(e) => (newModelText = { ...newModelText, [api.id]: e.currentTarget.value })}
+                                on:keydown={(e) => { if (e.key === "Enter") { e.preventDefault(); addModel(api.id); } }}
+                            />
+                            <button on:click={() => addModel(api.id)}>添加</button>
+                            <button class="pull" on:click={() => pullModels(api)} disabled={pulling[api.id]}>
+                                {pulling[api.id] ? "拉取中…" : "从接口拉取"}
+                            </button>
+                        </div>
+                        <small class="model-tip">勾选控制是否出现在顶栏切换菜单；点模型名立即切换。</small>
+                    </div>
+
+                    <div class="card-foot">
+                        <button class="test" on:click={() => testConn(api)} disabled={testing[api.id]}>
+                            {testing[api.id] ? "测试中…" : "测试这个 API"}
+                        </button>
+                        <span class="grow"></span>
+                        {#if confirmDropApiId === api.id}
+                            <button class="card-btn" on:click={() => (confirmDropApiId = "")}>取消</button>
+                            <button class="card-del confirm" on:click={() => removeApi(api.id)}>确认删除</button>
+                        {:else}
+                            <button class="card-del" on:click={() => removeApi(api.id)}>删除此服务</button>
+                        {/if}
+                    </div>
+
+                    {#if testResult[api.id]}
+                        <div class="res" class:err={/^失败|^拉取失败|至少要留/.test(testResult[api.id])}>{testResult[api.id]}</div>
+                    {/if}
                 </div>
-                {#if testResult[api.id]}
-                    <div class="res">{testResult[api.id]}</div>
-                {/if}
             {:else}
-                <button class="collapsed" on:click={() => (openId = api.id)}>
-                    <span class="collapsed-line">
-                        {PROTOCOLS.find((p) => p.value === api.protocol)?.label}
-                        · {api.baseURL || "未填地址"}
-                        · {api.models.length ? api.models.join("、") : "还没模型"}
-                    </span>
-                    <span class="edit-hint">展开编辑</span>
-                </button>
-                {#if testResult[api.id]}
-                    <div class="res">{testResult[api.id]}</div>
-                {/if}
+                <div class="head">
+                    <span class="head-title">已接入的服务（{cfg.apis.length}）</span>
+                    <button class="add-api" on:click={addApi}>+ 添加 API</button>
+                </div>
+                <p class="hint">配好常用服务后，可在主界面顶栏直接切换模型。</p>
+
+                <div class="api-list">
+                    {#each cfg.apis as api (api.id)}
+                        <div class="api-card" class:active={api.id === cfg.activeApiId}>
+                            <button class="collapsed" on:click={() => { openId = api.id; confirmDropApiId = ""; openMenuKey = ""; }}>
+                                <span class="dot" class:ok={api.id === cfg.activeApiId}></span>
+                                <span class="row-main">
+                                    <span class="row-title-line">
+                                        <span class="row-name">{api.name || "未命名服务"}</span>
+                                        {#if api.id === cfg.activeApiId}
+                                            <span class="tag">当前使用</span>
+                                        {/if}
+                                    </span>
+                                    <span class="collapsed-line">
+                                        {PROTOCOLS.find((p) => p.value === api.protocol)?.label} · {shortHost(api.baseURL)} · {api.models.length} 个模型
+                                    </span>
+                                </span>
+                            </button>
+                            <div class="row-actions">
+                                {#if api.id !== cfg.activeApiId}
+                                    <button class="card-btn quick-use" on:click={() => useApi(api.id)}>设为当前</button>
+                                {/if}
+                                <button class="row-edit" on:click={() => { openId = api.id; confirmDropApiId = ""; openMenuKey = ""; }} aria-label={`编辑 ${api.name || "未命名服务"}`}>
+                                    编辑
+                                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" /></svg>
+                                </button>
+                            </div>
+                        </div>
+                    {/each}
+                </div>
             {/if}
-        </div>
-    {/each}
-
-    <div class="sep"></div>
-
-    <div class="field">
-        <span>思考强度</span>
-        <div class="grid3">
-            {#each THINKING_LEVELS as lv}
-                <button class:active={cfg.thinking === lv} on:click={() => patch({ thinking: lv })}>
-                    {LEVEL_LABEL[lv]}
-                </button>
-            {/each}
-        </div>
-        {#if canThink}
-            <small>
-                档位会自动翻译成当前模型认识的写法。glm 只有 低/高/最高，
-                所以「最小」和「低」都发 low，「中」会升到 high。
-            </small>
         {:else}
-            <small>当前模型名看起来不支持思考，这个设置不会生效。</small>
+            <div class="params">
+                <div class="field">
+                    <span class="field-label">思考强度</span>
+                    <div class="grid3">
+                        {#each THINKING_LEVELS as lv}
+                            <button class:active={cfg.thinking === lv} on:click={() => patch({ thinking: lv })}>
+                                {LEVEL_LABEL[lv]}
+                            </button>
+                        {/each}
+                    </div>
+                    {#if canThink}
+                        <small>档位会自动映射成当前模型支持的写法（例如 glm 的「中」会升为 high）。</small>
+                    {:else}
+                        <small>当前模型不支持思考档位，此项暂不生效。</small>
+                    {/if}
+                </div>
+
+                <label class="field checkbox">
+                    <input type="checkbox" bind:checked={$settings.showReasoning} on:change={() => patch({ showReasoning: $settings.showReasoning })} />
+                    <span>显示思考过程</span>
+                </label>
+
+                <div class="grid2">
+                    <label class="field">
+                        <span class="field-label">温度</span>
+                        <input type="number" min="0" max="2" step="0.1" bind:value={$settings.temperature} on:input={setNumber("temperature", 0, 2)} />
+                    </label>
+                    <label class="field">
+                        <span class="field-label">最大输出 tokens</span>
+                        <input type="number" min="256" max="64000" step="256" bind:value={$settings.maxTokens} on:input={setNumber("maxTokens", 256, 64000)} />
+                    </label>
+                </div>
+
+                <div class="grid2">
+                    <label class="field">
+                        <span class="field-label">携带历史条数</span>
+                        <input type="number" min="1" max="50" bind:value={$settings.contextMessages} on:input={setNumber("contextMessages", 1, 50)} />
+                        <small>10 条适合日常对话。</small>
+                    </label>
+                    <label class="field">
+                        <span class="field-label">上下文上限</span>
+                        <input type="number" min="0" step="1000" bind:value={$settings.contextLimit} on:input={setNumber("contextLimit", 0, 4000000, true)} />
+                        <small>填 0 表示不检查。</small>
+                    </label>
+                </div>
+
+                <div class="privacy-note">改动自动保存。地址与密钥明文存于本地插件数据目录，请勿公开截图。</div>
+            </div>
         {/if}
     </div>
-
-    <label class="field checkbox">
-        <input type="checkbox" bind:checked={$settings.showReasoning} on:change={() => patch({ showReasoning: $settings.showReasoning })} />
-        <span>显示思考过程</span>
-    </label>
-
-    <div class="grid2">
-        <label class="field">
-            <span>温度</span>
-            <input type="number" min="0" max="2" step="0.1" bind:value={$settings.temperature} on:input={setNumber("temperature", 0, 2)} />
-        </label>
-        <label class="field">
-            <span>最大输出 tokens</span>
-            <input type="number" min="256" max="64000" step="256" bind:value={$settings.maxTokens} on:input={setNumber("maxTokens", 256, 64000)} />
-        </label>
-    </div>
-
-    <label class="field">
-        <span>带几条历史</span>
-        <input type="number" min="1" max="50" bind:value={$settings.contextMessages} on:input={setNumber("contextMessages", 1, 50)} />
-        <small>数值越大越费钱，10 条够日常用。</small>
-    </label>
-
-    <label class="field">
-        <span>上下文上限（token）</span>
-        <input type="number" min="0" step="1000" bind:value={$settings.contextLimit} on:input={setNumber("contextLimit", 0, 4000000, true)} />
-        <small>
-            超过这个数的大部分时会提醒你先清空对话。填 0 表示不检查。<br />
-            glm-5.3 这类长上下文模型填 200000 就行，不用太精确。
-        </small>
-    </label>
-
-    <div class="sep"></div>
-    <div class="hint">改动会自动保存。地址和密钥存在本机的插件数据目录里，不加密，注意别公开截图。</div>
 </div>
 
 <style>
-    .panel {
-        padding: 12px;
+    .settings {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
         font-size: 13px;
-        color: var(--b3-theme-on-background);
+        color: var(--ai-ink, var(--b3-theme-on-background));
         box-sizing: border-box;
     }
+
+    /* ---------- 顶部下划线 Tab ---------- */
+    .tabs {
+        display: flex;
+        gap: 4px;
+        padding: 0 14px;
+        border-bottom: 1px solid var(--ai-line, var(--b3-border-color));
+        flex-shrink: 0;
+    }
+    .tab {
+        position: relative;
+        height: 38px;
+        padding: 0 10px;
+        border: none;
+        background: transparent;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        font-size: 12.5px;
+        font-weight: 500;
+        font-family: inherit;
+        cursor: pointer;
+    }
+    .tab:hover {
+        color: var(--ai-ink, var(--b3-theme-on-background));
+    }
+    .tab.active {
+        color: var(--ai-accent, var(--b3-theme-primary));
+        font-weight: 600;
+    }
+    .tab.active::after {
+        content: "";
+        position: absolute;
+        left: 6px;
+        right: 6px;
+        bottom: 0;
+        height: 2px;
+        border-radius: 2px 2px 0 0;
+        background: var(--ai-accent, var(--b3-theme-primary));
+    }
+
+    .tab-body {
+        flex: 1;
+        overflow-y: auto;
+        padding: 14px;
+        min-height: 0;
+    }
+    .grow {
+        flex: 1;
+    }
+
+    /* ---------- 服务列表 ---------- */
     .head {
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 8px;
+    }
+    .head-title {
         font-size: 13px;
         font-weight: 600;
+        font-variant-numeric: tabular-nums;
     }
     .add-api {
-        border: 1px dashed var(--b3-border-color);
-        background: none;
-        border-radius: 6px;
-        padding: 4px 10px;
+        height: 28px;
+        padding: 0 11px;
+        border: 1px solid var(--ai-accent, var(--b3-theme-primary));
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-accent-soft, transparent);
+        color: var(--ai-accent, var(--b3-theme-primary));
         font-size: 12px;
-        color: var(--b3-theme-primary);
+        font-weight: 500;
+        font-family: inherit;
+        cursor: pointer;
+    }
+    .add-api:hover {
+        background: var(--ai-accent, var(--b3-theme-primary));
+        color: var(--ai-on-accent, var(--b3-theme-on-primary));
+    }
+    .hint {
+        margin: 6px 0 12px;
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        opacity: 0.8;
+    }
+    .api-list {
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-md, 8px);
+        overflow: hidden;
+        background: var(--ai-bg, var(--b3-theme-background));
+    }
+    .api-list .api-card {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 4px 10px 4px 0;
+        border-bottom: 1px solid var(--ai-line, var(--b3-border-color));
+        position: relative;
+    }
+    .api-list .api-card:last-child {
+        border-bottom: none;
+    }
+    .api-list .api-card.active {
+        background: var(--ai-soft, var(--b3-theme-surface));
+    }
+    .api-list .api-card.active::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        top: 8px;
+        bottom: 8px;
+        width: 3px;
+        border-radius: 0 2px 2px 0;
+        background: var(--ai-accent, var(--b3-theme-primary));
+    }
+    .collapsed {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 10px 6px 10px 14px;
+        border: none;
+        background: transparent;
+        color: inherit;
+        text-align: left;
         cursor: pointer;
         font-family: inherit;
     }
-    .add-api:hover {
-        border-color: var(--b3-theme-primary);
-        background: var(--b3-theme-surface);
-    }
-    .hint {
-        display: block;
-        margin: 6px 0 12px;
-        font-size: 11px;
-        line-height: 1.6;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.75;
-    }
-
-    /* ---------- API 卡片 ---------- */
-    .api-card {
-        border: 1px solid var(--b3-border-color);
-        border-radius: 8px;
-        padding: 10px;
-        margin-bottom: 10px;
-        background: var(--b3-theme-surface);
-    }
-    .api-card.active {
-        border-color: var(--b3-theme-primary);
-        background: var(--b3-theme-background);
-    }
-    .card-top {
-        display: flex;
-        align-items: center;
-        gap: 7px;
+    .collapsed:hover .row-name {
+        color: var(--ai-accent, var(--b3-theme-primary));
     }
     .dot {
         width: 7px;
         height: 7px;
         border-radius: 50%;
-        background: var(--b3-border-color);
+        background: var(--ai-muted, var(--b3-border-color));
+        opacity: 0.35;
         flex-shrink: 0;
     }
     .dot.ok {
-        background: #34a853;
-    }
-    .card-name {
-        flex: 1;
-        border: none;
-        background: none;
-        font-size: 13px;
-        font-weight: 600;
-        padding: 2px 4px;
-        border-radius: 4px;
-        min-width: 0;
-        color: var(--b3-theme-on-background);
-        font-family: inherit;
-    }
-    .card-name:hover,
-    .card-name:focus {
-        background: var(--b3-theme-background);
-        outline: none;
-    }
-    .tag {
-        font-size: 10px;
-        background: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
-        border-radius: 8px;
-        padding: 1px 7px;
-        flex-shrink: 0;
-    }
-    .card-btn {
-        border: 1px solid var(--b3-border-color);
-        background: none;
-        border-radius: 5px;
-        font-size: 11px;
-        padding: 2px 7px;
-        cursor: pointer;
-        color: var(--b3-theme-on-surface);
-        font-family: inherit;
-        flex-shrink: 0;
-    }
-    .card-btn:hover {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
-    }
-    .card-del {
-        border: none;
-        background: none;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.6;
-        font-size: 11px;
-        cursor: pointer;
-        font-family: inherit;
-        flex-shrink: 0;
-    }
-    .card-del:hover,
-    .card-del.confirm {
-        color: var(--b3-theme-error);
+        background: var(--ai-ok, #1f883d);
         opacity: 1;
     }
-    .confirm-bar {
+    .row-main {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+    }
+    .row-title-line {
         display: flex;
         align-items: center;
-        flex-wrap: wrap;
         gap: 6px;
-        padding: 5px 8px;
-        margin-bottom: 6px;
-        border: 1px solid var(--b3-theme-error);
-        border-radius: 5px;
-        font-size: 11px;
-        line-height: 1.5;
+        min-width: 0;
     }
-    .confirm-bar span {
-        flex: 1;
-        min-width: 120px;
-    }
-    .confirm-yes,
-    .confirm-no {
-        border: 1px solid var(--b3-border-color);
-        background: none;
-        border-radius: 4px;
-        padding: 2px 8px;
-        font-size: 11px;
-        cursor: pointer;
-        font-family: inherit;
-    }
-    .confirm-yes {
-        border-color: var(--b3-theme-error);
-        background: var(--b3-theme-error);
-        color: #fff;
-    }
-    .collapsed {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        width: 100%;
-        border: none;
-        background: none;
-        text-align: left;
-        padding: 6px 0 0 16px;
-        cursor: pointer;
-        font-family: inherit;
-    }
-    .collapsed-line {
-        flex: 1;
-        font-size: 11px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.8;
+    .row-name {
+        font-size: 13px;
+        font-weight: 600;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
     }
-    .edit-hint {
-        font-size: 10px;
-        color: var(--b3-theme-primary);
+    .collapsed-line {
+        font-size: 11.5px;
+        font-variant-numeric: tabular-nums;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        opacity: 0.76;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .row-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+    }
+    .row-edit {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        height: 26px;
+        padding: 0 6px;
+        border: none;
+        border-radius: var(--ai-r-sm, 6px);
+        background: transparent;
+        font-size: 12px;
+        font-family: inherit;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        cursor: pointer;
+        flex-shrink: 0;
+    }
+    .row-edit:hover {
+        background: var(--ai-soft, var(--b3-theme-surface));
+        color: var(--ai-accent, var(--b3-theme-primary));
+    }
+    .quick-use {
         flex-shrink: 0;
     }
 
-    .seg {
+    /* ---------- 详情编辑页 ---------- */
+    .api-card.editing {
         display: flex;
-        gap: 4px;
-        margin: 9px 0 4px;
+        flex-direction: column;
+        gap: 2px;
     }
-    .seg button {
-        flex: 1;
-        padding: 5px 0;
-        border: 1px solid var(--b3-border-color);
-        border-radius: 5px;
+    .detail-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding-bottom: 12px;
+        margin-bottom: 12px;
+        border-bottom: 1px solid var(--ai-line, var(--b3-border-color));
+    }
+    .back-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 28px;
+        padding: 0 8px 0 4px;
+        border: none;
+        border-radius: var(--ai-r-sm, 6px);
         background: transparent;
-        color: var(--b3-theme-on-background);
+        color: var(--ai-ink, var(--b3-theme-on-background));
+        font-size: 12.5px;
+        font-weight: 600;
+        font-family: inherit;
         cursor: pointer;
+    }
+    .back-btn:hover {
+        background: var(--ai-soft, var(--b3-theme-surface));
+    }
+    .tag {
+        padding: 2px 8px;
+        border-radius: var(--ai-r-pill, 999px);
+        background: var(--ai-accent-soft, rgba(128, 128, 128, 0.14));
+        color: var(--ai-accent, var(--b3-theme-primary));
+        font-size: 11px;
+        font-weight: 600;
+        flex-shrink: 0;
+    }
+    .card-btn {
+        height: 26px;
+        padding: 0 9px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-sm, 6px);
+        background: transparent;
+        color: var(--ai-ink, var(--b3-theme-on-background));
         font-size: 11.5px;
         font-family: inherit;
+        cursor: pointer;
+        flex-shrink: 0;
     }
-    .seg button.active {
-        background: var(--b3-theme-primary);
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
-    }
-    .seg-hint {
-        display: block;
-        margin-bottom: 8px;
-        font-size: 10.5px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.7;
+    .card-btn:hover {
+        border-color: var(--ai-accent, var(--b3-theme-primary));
+        color: var(--ai-accent, var(--b3-theme-primary));
     }
 
     .f {
         display: block;
-        margin-bottom: 9px;
+        margin-bottom: 12px;
     }
-    .f > span {
+    .f > span,
+    .f-label {
         display: block;
-        margin-bottom: 3px;
-        color: var(--b3-theme-on-surface);
-        font-size: 11px;
-    }
-    .f small {
-        display: block;
-        margin-top: 4px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.7;
-        font-size: 10.5px;
-        line-height: 1.5;
+        margin-bottom: 5px;
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
     }
     input {
         width: 100%;
+        height: 34px;
         box-sizing: border-box;
-        padding: 6px 8px;
-        border: 1px solid var(--b3-border-color);
-        border-radius: var(--b3-border-radius);
-        background: var(--b3-theme-background);
-        color: var(--b3-theme-on-background);
-        font-size: 12px;
+        padding: 0 10px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-bg, var(--b3-theme-background));
+        color: var(--ai-ink, var(--b3-theme-on-background));
+        font-size: 12.5px;
         font-family: inherit;
     }
     input:focus {
         outline: none;
-        border-color: var(--b3-theme-primary);
-    }
-    .card-top .card-name {
-        padding: 2px 4px;
+        border-color: var(--ai-accent, var(--b3-theme-primary));
     }
 
+    .key-wrap {
+        position: relative;
+        display: flex;
+        align-items: center;
+    }
+    .key-wrap input {
+        padding-right: 36px;
+        font-family: var(--ai-mono, ui-monospace, monospace);
+        font-size: 12px;
+    }
+    .eye-btn {
+        position: absolute;
+        right: 4px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 28px;
+        height: 28px;
+        border: none;
+        border-radius: var(--ai-r-sm, 6px);
+        background: transparent;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        cursor: pointer;
+    }
+    .eye-btn:hover {
+        background: var(--ai-soft, var(--b3-theme-surface));
+        color: var(--ai-ink, var(--b3-theme-on-background));
+    }
+
+    .seg {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 2px;
+        padding: 2px;
+        border-radius: var(--ai-r-md, 8px);
+        background: var(--ai-soft, var(--b3-theme-surface));
+    }
+    .seg button {
+        height: 28px;
+        border: none;
+        border-radius: var(--ai-r-sm, 6px);
+        background: transparent;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        font-size: 12px;
+        font-family: inherit;
+        cursor: pointer;
+    }
+    .seg button.active {
+        background: var(--ai-bg, var(--b3-theme-background));
+        color: var(--ai-ink, var(--b3-theme-on-background));
+        font-weight: 600;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .seg-hint {
+        display: block;
+        margin-top: 4px;
+        font-size: 11.5px;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        opacity: 0.78;
+    }
+
+    /* ---------- 模型行列表 ---------- */
+    .model-section {
+        margin-top: 4px;
+    }
     .model-head {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        margin-bottom: 3px;
-        color: var(--b3-theme-on-surface);
-        font-size: 11px;
-    }
-    /* 模型分组小标题：聊天 / 画图 / 用不了 */
-    .group-label {
-        font-size: 10px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.75;
-        margin: 6px 0 3px;
-    }
-    .group-label em {
-        font-style: normal;
-        opacity: 0.8;
-    }
-    .group-label.image {
-        color: #b87413;
-    }
-    .group-label.dead {
-        opacity: 0.55;
+        margin-bottom: 6px;
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
     }
     .clear-all {
-        border: 1px solid var(--b3-border-color);
+        border: none;
         background: none;
-        border-radius: 5px;
-        padding: 1px 7px;
-        font-size: 10.5px;
-        color: var(--b3-theme-on-surface);
+        padding: 2px 4px;
+        font-size: 11.5px;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
         cursor: pointer;
         font-family: inherit;
-        flex-shrink: 0;
     }
     .clear-all:hover {
-        border-color: var(--b3-theme-error);
-        color: var(--b3-theme-error);
+        color: var(--ai-danger, var(--b3-theme-error));
     }
-    .model-list {
+    .confirm-bar {
         display: flex;
-        flex-wrap: wrap;
-        gap: 5px;
+        flex-direction: column;
+        gap: 8px;
+        padding: 9px 10px;
+        margin-bottom: 8px;
+        border: 1px solid var(--ai-danger, var(--b3-theme-error));
+        border-radius: var(--ai-r-md, 8px);
+        background: var(--ai-danger-soft, transparent);
+        font-size: 12px;
+        line-height: 1.5;
+    }
+    .confirm-btns {
+        display: flex;
+        justify-content: flex-end;
+        gap: 6px;
+    }
+    .confirm-yes,
+    .confirm-no {
+        height: 26px;
+        padding: 0 10px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-bg, var(--b3-theme-background));
+        color: var(--ai-ink, var(--b3-theme-on-background));
+        font-size: 11.5px;
+        font-family: inherit;
+        cursor: pointer;
+    }
+    .confirm-yes {
+        border-color: var(--ai-danger, var(--b3-theme-error));
+        background: var(--ai-danger, var(--b3-theme-error));
+        color: #fff;
+    }
+
+    .group-label {
+        margin: 8px 0 4px;
+        font-size: 11.5px;
+        font-weight: 500;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+    }
+    .group-label.image {
+        color: var(--ai-img, #2f6b9a);
+    }
+    .group-label.dead {
+        opacity: 0.7;
+    }
+    .model-table {
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-md, 8px);
+        background: var(--ai-bg, var(--b3-theme-background));
         margin-bottom: 6px;
     }
     .model-chip {
-        display: inline-flex;
+        display: flex;
         align-items: center;
-        gap: 2px;
-        border: 1px solid var(--b3-border-color);
-        background: var(--b3-theme-background);
-        border-radius: 11px;
-        padding: 1px 3px 1px 4px;
-        font-size: 11px;
+        gap: 6px;
+        min-height: 36px;
+        padding: 0 6px 0 4px;
+        border-bottom: 1px solid var(--ai-line, var(--b3-border-color));
+    }
+    .model-chip:last-child {
+        border-bottom: none;
     }
     .model-chip.active {
-        border-color: var(--b3-theme-primary);
-        background: var(--b3-theme-surface);
+        background: var(--ai-accent-soft, rgba(128, 128, 128, 0.1));
     }
-    /* 勾选框：决定这个模型会不会出现在顶栏的切换列表里 */
+    .model-chip.image.active {
+        background: var(--ai-img-soft, rgba(47, 107, 154, 0.12));
+    }
+    .model-chip.bad {
+        opacity: 0.68;
+    }
     .chip-pick {
-        width: 13px;
-        height: 13px;
-        flex-shrink: 0;
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        border: 1px solid var(--b3-border-color);
-        background: var(--b3-theme-background);
-        border-radius: 3px;
-        font-size: 9px;
-        line-height: 1;
-        color: transparent;
-        cursor: pointer;
+        width: 28px;
+        height: 28px;
         padding: 0;
-        font-family: inherit;
-    }
-    .chip-pick:hover {
-        border-color: var(--b3-theme-primary);
-    }
-    .chip-pick.on {
-        background: var(--b3-theme-primary);
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
-    }
-    /* 没勾选的模型名字淡一点，一眼看出"它不在顶栏里" */
-    .model-chip.unpicked .chip-name {
-        opacity: 0.55;
-    }
-
-    /* 手动标记按钮：小一号，放在模型名和 × 之间 */
-    .chip-mark {
         border: none;
-        background: none;
-        color: var(--b3-theme-on-surface);
-        font-size: 9.5px;
+        border-radius: var(--ai-r-sm, 6px);
+        background: transparent;
         cursor: pointer;
-        padding: 0 3px;
-        font-family: inherit;
-        opacity: 0.6;
-        white-space: nowrap;
+        flex-shrink: 0;
     }
-    .chip-mark:hover {
-        color: #b87413;
-        opacity: 1;
+    .chip-pick:hover .pick-box {
+        border-color: var(--ai-accent, var(--b3-theme-primary));
     }
-    .model-chip.image .chip-mark {
-        opacity: 0.9;
+    .pick-box {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 15px;
+        height: 15px;
+        border: 1.5px solid var(--ai-line, var(--b3-border-color));
+        border-radius: 4px;
+        background: var(--ai-bg, var(--b3-theme-background));
+        color: transparent;
     }
-    /* 画图模型：橙色底，和聊天模型一眼分得开 */
-    .model-chip.image {
-        border-color: #d9a25c;
-        background: rgba(224, 139, 45, 0.12);
-    }
-    .model-chip.image.active {
-        border-color: #c8760a;
-        background: #c8760a;
-    }
-    .model-chip.image.active .chip-name {
-        color: #fff;
-    }
-    /* 看起来不能聊天的名字给个灰底，点之前就能看出不对劲 */
-    .model-chip.bad {
-        border-style: dashed;
-        background: var(--b3-theme-surface);
-        opacity: 0.72;
+    .chip-pick.on .pick-box {
+        background: var(--ai-accent, var(--b3-theme-primary));
+        border-color: var(--ai-accent, var(--b3-theme-primary));
+        color: var(--ai-on-accent, var(--b3-theme-on-primary));
     }
     .chip-name {
+        flex: 1;
+        min-width: 0;
         border: none;
         background: none;
-        color: inherit;
-        font-size: 11px;
-        cursor: pointer;
-        padding: 0 4px;
+        padding: 6px 2px;
+        color: var(--ai-ink, var(--b3-theme-on-background));
+        font-size: 12.5px;
         font-family: inherit;
-        max-width: 160px;
+        text-align: left;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+        cursor: pointer;
+    }
+    .model-chip.unpicked .chip-name {
+        opacity: 0.6;
     }
     .model-chip.active .chip-name {
-        color: var(--b3-theme-primary);
+        color: var(--ai-accent, var(--b3-theme-primary));
         font-weight: 600;
     }
-    .chip-x {
+    .model-chip.image.active .chip-name {
+        color: var(--ai-img, #2f6b9a);
+    }
+    .chip-kind {
+        flex-shrink: 0;
+        padding: 1px 6px;
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-soft, var(--b3-theme-surface));
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        font-size: 11px;
+        font-weight: 500;
+    }
+    .chip-kind.image {
+        background: var(--ai-img-soft, rgba(47, 107, 154, 0.12));
+        color: var(--ai-img, #2f6b9a);
+    }
+    .chip-more-wrap {
+        position: relative;
+        flex-shrink: 0;
+    }
+    .chip-more {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 28px;
+        height: 28px;
         border: none;
-        background: none;
+        border-radius: var(--ai-r-sm, 6px);
+        background: transparent;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
         cursor: pointer;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.55;
+    }
+    .chip-more:hover {
+        background: var(--ai-soft, var(--b3-theme-surface));
+        color: var(--ai-ink, var(--b3-theme-on-background));
+    }
+    .chip-menu {
+        position: absolute;
+        top: calc(100% + 2px);
+        right: 0;
+        z-index: 20;
+        min-width: 118px;
+        padding: 4px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-md, 8px);
+        background: var(--ai-bg, var(--b3-theme-background));
+        box-shadow: var(--ai-shadow, 0 8px 24px rgba(0, 0, 0, 0.16));
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+    }
+    .chip-mark,
+    .chip-x {
+        width: 100%;
+        padding: 6px 9px;
+        border: none;
+        border-radius: var(--ai-r-sm, 6px);
+        background: transparent;
+        color: var(--ai-ink, var(--b3-theme-on-background));
         font-size: 12px;
-        line-height: 1;
-        padding: 0 2px;
         font-family: inherit;
+        text-align: left;
+        cursor: pointer;
+        white-space: nowrap;
+    }
+    .chip-mark:hover {
+        background: var(--ai-soft, var(--b3-theme-surface));
+    }
+    .chip-x {
+        color: var(--ai-danger, var(--b3-theme-error));
     }
     .chip-x:hover {
-        color: var(--b3-theme-error);
-        opacity: 1;
+        background: var(--ai-danger-soft, rgba(210, 60, 60, 0.1));
     }
-    .none {
-        font-size: 11px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.6;
+    .model-empty {
+        padding: 12px;
+        margin-bottom: 8px;
+        border: 1px dashed var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-md, 8px);
+        text-align: center;
+        font-size: 12px;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
     }
     .model-add {
         display: flex;
-        gap: 5px;
+        gap: 6px;
+        margin-top: 8px;
     }
     .model-add input {
         flex: 1;
@@ -1145,108 +1512,146 @@
     }
     .model-add button {
         flex-shrink: 0;
-        border: 1px solid var(--b3-border-color);
-        background: none;
-        border-radius: 5px;
-        padding: 5px 9px;
-        font-size: 11px;
-        cursor: pointer;
-        color: var(--b3-theme-on-background);
+        height: 34px;
+        padding: 0 11px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-bg, var(--b3-theme-background));
+        color: var(--ai-ink, var(--b3-theme-on-background));
+        font-size: 12px;
         font-family: inherit;
+        cursor: pointer;
         white-space: nowrap;
     }
-    .model-add button:hover {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
+    .model-add button:hover:not(:disabled) {
+        border-color: var(--ai-accent, var(--b3-theme-primary));
+        color: var(--ai-accent, var(--b3-theme-primary));
     }
     .model-add .pull {
-        color: var(--b3-theme-primary);
+        color: var(--ai-accent, var(--b3-theme-primary));
     }
     .model-add button:disabled {
         opacity: 0.5;
         cursor: default;
     }
+    .model-tip {
+        display: block;
+        margin-top: 6px;
+        font-size: 11.5px;
+        line-height: 1.5;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        opacity: 0.78;
+    }
 
+    /* ---------- 底部操作栏 ---------- */
     .card-foot {
         display: flex;
         align-items: center;
         gap: 8px;
-        border-top: 1px solid var(--b3-border-color);
-        padding-top: 8px;
-        margin-top: 4px;
+        padding-top: 12px;
+        margin-top: 8px;
+        border-top: 1px solid var(--ai-line, var(--b3-border-color));
     }
-    .card-foot .test {
-        border: 1px solid var(--b3-theme-primary);
-        background: none;
-        color: var(--b3-theme-primary);
-        border-radius: 5px;
-        padding: 4px 10px;
-        font-size: 11.5px;
-        cursor: pointer;
+    .test {
+        height: 32px;
+        padding: 0 14px;
+        border: 1px solid var(--ai-accent, var(--b3-theme-primary));
+        border-radius: var(--ai-r-sm, 6px);
+        background: transparent;
+        color: var(--ai-accent, var(--b3-theme-primary));
+        font-size: 12.5px;
+        font-weight: 500;
         font-family: inherit;
+        cursor: pointer;
     }
-    .card-foot .test:disabled {
+    .test:hover:not(:disabled) {
+        background: var(--ai-accent-soft, rgba(128, 128, 128, 0.12));
+    }
+    .test:disabled {
         opacity: 0.5;
         cursor: default;
     }
-    .collapse {
+    .card-del {
+        height: 30px;
+        padding: 0 8px;
         border: none;
-        background: none;
-        font-size: 11px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.7;
-        cursor: pointer;
+        border-radius: var(--ai-r-sm, 6px);
+        background: transparent;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        font-size: 12px;
         font-family: inherit;
+        cursor: pointer;
+    }
+    .card-del:hover {
+        color: var(--ai-danger, var(--b3-theme-error));
+        background: var(--ai-danger-soft, rgba(210, 60, 60, 0.1));
+    }
+    .card-del.confirm {
+        background: var(--ai-danger, var(--b3-theme-error));
+        color: #fff;
     }
     .res {
-        margin-top: 6px;
-        font-size: 11px;
-        line-height: 1.6;
-        color: var(--b3-theme-on-surface);
-        word-break: break-all;
+        margin-top: 10px;
+        padding: 8px 10px;
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-soft, var(--b3-theme-surface));
+        font-size: 12px;
+        line-height: 1.55;
+        color: var(--ai-ink, var(--b3-theme-on-background));
+        word-break: break-word;
     }
-    .grow {
-        flex: 1;
+    .res.err {
+        background: var(--ai-danger-soft, rgba(210, 60, 60, 0.1));
+        color: var(--ai-danger, var(--b3-theme-error));
     }
 
-    /* ---------- 全局偏好 ---------- */
+    /* ---------- 对话参数 Tab ---------- */
+    .params {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+    }
     .field {
         display: block;
-        margin-bottom: 12px;
     }
-    .field > span {
+    .field-label {
         display: block;
-        margin-bottom: 4px;
-        color: var(--b3-theme-on-surface);
+        margin-bottom: 6px;
         font-size: 12px;
+        font-weight: 500;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
     }
     .field small {
         display: block;
-        margin-top: 4px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.75;
-        font-size: 11px;
+        margin-top: 5px;
+        font-size: 11.5px;
         line-height: 1.5;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        opacity: 0.78;
     }
     .grid3 {
         display: grid;
         grid-template-columns: repeat(3, 1fr);
-        gap: 4px;
+        gap: 6px;
     }
     .grid3 button {
-        padding: 6px 0;
-        border: 1px solid var(--b3-border-color);
-        border-radius: var(--b3-border-radius);
+        height: 32px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-sm, 6px);
         background: transparent;
-        color: var(--b3-theme-on-background);
-        cursor: pointer;
+        color: var(--ai-ink, var(--b3-theme-on-background));
         font-size: 12px;
         font-family: inherit;
+        cursor: pointer;
+    }
+    .grid3 button:hover {
+        background: var(--ai-soft, var(--b3-theme-surface));
     }
     .grid3 button.active {
-        background: var(--b3-theme-primary);
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
+        background: var(--ai-accent, var(--b3-theme-primary));
+        border-color: var(--ai-accent, var(--b3-theme-primary));
+        color: var(--ai-on-accent, var(--b3-theme-on-primary));
+        font-weight: 600;
     }
     .grid2 {
         display: grid;
@@ -1257,17 +1662,34 @@
         display: flex;
         align-items: center;
         gap: 8px;
+        padding: 10px 12px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-md, 8px);
+        cursor: pointer;
     }
     .checkbox input {
-        width: auto;
+        width: 16px;
+        height: 16px;
         margin: 0;
+        accent-color: var(--ai-accent, var(--b3-theme-primary));
     }
-    .checkbox span {
-        margin: 0;
+    .privacy-note {
+        padding-top: 10px;
+        border-top: 1px solid var(--ai-line, var(--b3-border-color));
+        font-size: 11.5px;
+        line-height: 1.55;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        opacity: 0.78;
     }
-    .sep {
-        height: 1px;
-        background: var(--b3-border-color);
-        margin: 12px 0;
+
+    @media (pointer: coarse) {
+        .model-chip {
+            min-height: 44px;
+        }
+        .chip-pick,
+        .chip-more {
+            width: 36px;
+            height: 36px;
+        }
     }
 </style>

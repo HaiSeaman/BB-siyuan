@@ -253,7 +253,7 @@ console.log("手机端形态（没有 require）：");
     const local = (sel) => host2.querySelector(sel);
     const localAll = (sel) => Array.from(host2.querySelectorAll(sel));
 
-    ok("手机端有「显示在侧栏」按钮", localAll(".icon-btn").some((b) => (b.textContent || "").includes("显示在侧栏")));
+    ok("手机端有「侧栏」快捷入口", localAll(".icon-btn").some((b) => (b.textContent || "").includes("侧栏") || (b.getAttribute("title") || "").includes("侧栏")));
     const mb = local(".model-btn");
     mb.dispatchEvent(new window.Event("click", { bubbles: true }));
     await tick();
@@ -344,9 +344,9 @@ console.log("设置页点模型名必须切换当前 API：");
     const cards = localAll(".drawer .api-card");
     ok("两张 API 卡片都在", cards.length === 2, "实际 " + cards.length);
 
-    // B 卡片名是 input，文字里看不到名字，所以内容用地址/模型判断
+    // 主从列表：卡片行展示精简主机名和模型数量，不堆满原始模型名
     const cardB = cards[1];
-    ok("第二张卡是 B（看地址和模型）", (cardB?.textContent || "").includes("http://b/v1") && (cardB?.textContent || "").includes("n1"), cardB?.textContent);
+    ok("第二张卡是 B（看名称、主机名和模型数）", (cardB?.textContent || "").includes("中转站B") && (cardB?.textContent || "").includes("· b ·") && (cardB?.textContent || "").includes("1 个模型"), cardB?.textContent);
 
     // 先把当前切回 A，这样后面点 B 才是在验证「切换」，而不是本来就对
     const useB = Array.from(localAll(".drawer .api-card")[1].querySelectorAll(".card-btn")).find((b) =>
@@ -366,41 +366,47 @@ console.log("设置页点模型名必须切换当前 API：");
     const beforeBar = local(".model-btn")?.textContent || "";
     ok("点之前顶栏是 A 的模型", beforeBar.includes("m1"), beforeBar);
 
-    // 第二张卡（B）还没展开，点它展开
+    // 第二张卡（B）点开后进入单服务编辑视图
     const expand = localAll(".drawer .api-card")[1].querySelector(".collapsed");
-    ok("B 有展开按钮", !!expand);
+    ok("B 有编辑入口", !!expand);
     if (expand) {
         clickIn(expand);
         await tick();
     }
 
-    // 在 B 的卡片里点模型名
-    const cardB2 = localAll(".drawer .api-card")[1];
+    // 在 B 的详情页里点模型名
+    const cardB2 = local(".drawer .api-card.editing");
+    ok("进入 B 的详情编辑视图", !!cardB2);
     const chipsB = Array.from(cardB2.querySelectorAll(".model-chip .chip-name"));
-    ok("B 卡片里能看到模型 n1", chipsB.some((c) => (c.textContent || "").trim() === "n1"), JSON.stringify(chipsB.map((c) => c.textContent)));
+    ok("B 详情页里能看到模型 n1", chipsB.some((c) => (c.textContent || "").trim() === "n1"), JSON.stringify(chipsB.map((c) => c.textContent)));
     const targetChip = chipsB.find((c) => (c.textContent || "").trim() === "n1");
     if (targetChip) {
         clickIn(targetChip);
         await tick();
-        // 顶栏必须跟着变成 B · n1（这正是以前「点了没反应」的地方）
         const bar = local(".model-btn")?.textContent || "";
         ok("顶栏变成了 n1（真的切过去了）", bar.includes("n1"), bar);
         const res = local(".drawer .res")?.textContent || "";
         ok("给出了已切换的提示", /已切到/.test(res), res);
     }
 
-    // 「清除其他模型」：只清没选中的，当前选中的必须留着
-    // 先用一张「多模型」的新 API 卡片来测（一行一个模型才看得出清没清）
+    // 返回列表再点「添加 API」
+    const backBtn = local(".drawer .back-btn");
+    ok("详情页有返回列表按钮", !!backBtn);
+    if (backBtn) {
+        clickIn(backBtn);
+        await tick();
+    }
+
     window.confirm = () => true;
     const addApiBtn = localAll(".drawer .add-api")[0];
     ok("有「添加 API」按钮", !!addApiBtn);
     if (addApiBtn) {
         clickIn(addApiBtn);
         await tick();
-        // 新卡会自动展开，往里面塞三个模型并选中第二个
-        const addInput = localAll(".drawer .model-add input").pop();
+        // 新卡会自动进入编辑视图，往里面塞三个模型并选中第二个
+        const addInput = local(".drawer .model-add input");
         const addBtn = Array.from(localAll(".drawer .model-add button")).filter((b) => (b.textContent || "").trim() === "添加").pop();
-        ok("新卡片有模型输入框", !!addInput);
+        ok("新服务有模型输入框", !!addInput);
         if (addInput && addBtn) {
             for (const name of ["m-one", "m-two", "m-three"]) {
                 addInput.value = name;
@@ -409,7 +415,7 @@ console.log("设置页点模型名必须切换当前 API：");
                 clickIn(Array.from(localAll(".drawer .model-add button")).filter((b) => (b.textContent || "").trim() === "添加").pop());
                 await tick();
             }
-            const card = localAll(".drawer .api-card").pop();
+            const card = local(".drawer .api-card.editing");
             const chips = Array.from(card.querySelectorAll(".model-chip .chip-name"));
             ok("三个模型都在", chips.length === 3, "实际 " + chips.length);
             const pick = chips.find((c) => (c.textContent || "").trim() === "m-two");
@@ -423,13 +429,13 @@ console.log("设置页点模型名必须切换当前 API：");
                 const beforeChips = card.querySelectorAll(".model-chip").length;
                 clickIn(clearBtn2);
                 await tick();
-                const confirmClearBtn = localAll(".drawer .api-card").pop().querySelector(".confirm-yes");
+                const confirmClearBtn = local(".drawer .api-card.editing .confirm-yes");
                 ok("出现内联确认清除按钮", !!confirmClearBtn);
                 if (confirmClearBtn) {
                     clickIn(confirmClearBtn);
                     await tick();
                 }
-                const nowCard = localAll(".drawer .api-card").pop();
+                const nowCard = local(".drawer .api-card.editing");
                 const afterChips = nowCard.querySelectorAll(".model-chip").length;
                 ok("点清除后模型变少", afterChips < beforeChips, beforeChips + " → " + afterChips);
                 ok("只剩一个模型", afterChips === 1, "实际 " + afterChips);

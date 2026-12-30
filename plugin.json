@@ -2,7 +2,7 @@
   "name": "siyuan-plugin-ai-chat",
   "author": "xi",
   "url": "https://github.com/",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "minAppVersion": "3.8.5",
   "backends": ["windows", "linux", "darwin", "android", "ios", "harmony"],
   "frontends": ["desktop", "desktop-window", "mobile"],

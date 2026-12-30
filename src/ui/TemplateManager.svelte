@@ -29,6 +29,7 @@
     }
 
     function startNew() {
+        confirmDeleteId = null;
         const t = createTemplate("新模板", "在这里写你的提示词。\n\n这是给 AI 的规则，每次对话都会带上它。");
         const next = addTemplate(list, t);
         commit(next);
@@ -40,6 +41,7 @@
     }
 
     function startEdit(id: string) {
+        confirmDeleteId = null;
         const t = findTemplate(list, id);
         if (!t) return;
         editingId = id;
@@ -90,34 +92,34 @@
 
 <div class="panel">
     {#if editingId}
-        <div class="row title-row">
-            <strong>编辑模板</strong>
-            <button class="link" on:click={cancelEdit}>取消</button>
+        <div class="detail-head">
+            <button class="back-btn" on:click={cancelEdit}>
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M10 3.5 5.5 8 10 12.5" />
+                </svg>
+                返回列表
+            </button>
+            <span class="detail-title">编辑模板</span>
         </div>
-    {/if}
 
-    {#if editingId}
         <label class="field">
-            <span>名字</span>
-            <input bind:value={editName} placeholder="比如：日记复盘" />
+            <span>名称</span>
+            <input bind:value={editName} placeholder="例如：日记复盘助手" />
         </label>
 
         <label class="field">
-            <span>提示词正文（会作为系统提示发给 AI）</span>
-            <textarea bind:value={editContent} rows="14" placeholder="在这里写你要 AI 怎么做的规则"></textarea>
+            <span>提示词正文</span>
+            <textarea bind:value={editContent} rows="12" placeholder="写下希望 AI 遵循的规则（作为系统提示发送）"></textarea>
         </label>
 
         <div class="field">
             <span>插入变量</span>
             <div class="vars">
                 {#each VARS as v}
-                    <button class="var" on:click={() => insertVar(v)}>{{v}}</button>
+                    <button class="var" type="button" on:click={() => insertVar(v)}>{"{{" + v + "}}"}</button>
                 {/each}
             </div>
-            <small>
-                <code>&#123;&#123;date&#125;&#125;</code> <code>&#123;&#123;time&#125;&#125;</code> <code>&#123;&#123;weekday&#125;&#125;</code> 是当前日期时间。<br />
-                <code>&#123;&#123;doc_title&#125;&#125;</code> 是当前文档标题。
-            </small>
+            <small>日期、时间、星期与当前文档标题会自动替换。</small>
         </div>
 
         {#if formError}
@@ -125,227 +127,297 @@
         {/if}
         <button class="primary" on:click={saveEdit}>保存</button>
     {:else}
-        <div class="hint-box">
-            点一个模板套用规则，之后每次对话都会带上它。模板正文就是给 AI 的规则。
+        <div class="head">
+            <span class="head-title">提示词模板（{list.length}）</span>
+            <button class="add-btn" on:click={startNew}>+ 新建模板</button>
         </div>
 
-        <div class="list">
-            {#each list as t, i}
-                <div class="item">
-                    <div class="item-main">
-                        <div class="item-name">{t.name}</div>
-                        <div class="item-preview">{t.content.slice(0, 70)}{t.content.length > 70 ? "…" : ""}</div>
+        {#if list.length === 0}
+            <div class="empty">还没有模板，点右上角新建一个。</div>
+        {:else}
+            <div class="list">
+                {#each list as t, i (t.id)}
+                    <div class="item">
+                        <div class="item-main">
+                            <div class="item-name">{t.name}</div>
+                            <div class="item-preview">{t.content.slice(0, 72)}{t.content.length > 72 ? "…" : ""}</div>
+                        </div>
+                        {#if confirmDeleteId === t.id}
+                            <div class="confirm-bar">
+                                <span>确定删除「{t.name}」？</span>
+                                <div class="confirm-btns">
+                                    <button class="mini" on:click={() => (confirmDeleteId = null)}>取消</button>
+                                    <button class="mini danger-fill" on:click={doDelete}>确认删除</button>
+                                </div>
+                            </div>
+                        {:else}
+                            <div class="item-ops">
+                                <button class="mini icon" on:click={() => move(t.id, -1)} disabled={i === 0} title="上移" aria-label="上移">
+                                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 9.5 8 6l3.5 3.5" /></svg>
+                                </button>
+                                <button class="mini icon" on:click={() => move(t.id, 1)} disabled={i === list.length - 1} title="下移" aria-label="下移">
+                                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5" /></svg>
+                                </button>
+                                <span class="grow"></span>
+                                <button class="mini" on:click={() => startEdit(t.id)}>编辑</button>
+                                <button class="mini danger" on:click={() => askDelete(t.id)}>删除</button>
+                            </div>
+                        {/if}
                     </div>
-                    <div class="item-ops">
-                        <button class="mini" on:click={() => move(t.id, -1)} disabled={i === 0} title="上移">↑</button>
-                        <button class="mini" on:click={() => move(t.id, 1)} disabled={i === list.length - 1} title="下移">↓</button>
-                        <button class="mini" on:click={() => startEdit(t.id)}>改</button>
-                        <button class="mini danger" on:click={() => askDelete(t.id)}>删</button>
-                    </div>
-                </div>
-            {/each}
-        </div>
-
-        <button class="primary" on:click={startNew}>+ 新建模板</button>
+                {/each}
+            </div>
+        {/if}
     {/if}
 </div>
 
-{#if confirmDeleteId}
-    <div class="mask">
-        <div class="dialog">
-            <p>确定删掉「{findTemplate(list, confirmDeleteId)?.name}」这个模板吗？</p>
-            <div class="dialog-btns">
-                <button class="link" on:click={() => (confirmDeleteId = null)}>取消</button>
-                <button class="danger-btn" on:click={doDelete}>删除</button>
-            </div>
-        </div>
-    </div>
-{/if}
-
 <style>
     .panel {
-        padding: 12px;
+        padding: 14px;
         font-size: 13px;
-        color: var(--b3-theme-on-background);
+        color: var(--ai-ink, var(--b3-theme-on-background));
         box-sizing: border-box;
     }
-    .row {
+    .head {
         display: flex;
         align-items: center;
         justify-content: space-between;
-    }
-    .title-row {
+        gap: 8px;
         margin-bottom: 12px;
+    }
+    .head-title {
+        font-size: 13px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+    }
+    .add-btn {
+        height: 28px;
+        padding: 0 11px;
+        border: 1px solid var(--ai-accent, var(--b3-theme-primary));
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-accent-soft, transparent);
+        color: var(--ai-accent, var(--b3-theme-primary));
+        font-size: 12px;
+        font-weight: 500;
+        font-family: inherit;
+        cursor: pointer;
+    }
+    .add-btn:hover {
+        background: var(--ai-accent, var(--b3-theme-primary));
+        color: var(--ai-on-accent, var(--b3-theme-on-primary));
+    }
+    .detail-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding-bottom: 12px;
+        margin-bottom: 14px;
+        border-bottom: 1px solid var(--ai-line, var(--b3-border-color));
+    }
+    .back-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 28px;
+        padding: 0 8px 0 4px;
+        border: none;
+        border-radius: var(--ai-r-sm, 6px);
+        background: transparent;
+        color: var(--ai-ink, var(--b3-theme-on-background));
+        font-size: 12.5px;
+        font-weight: 600;
+        font-family: inherit;
+        cursor: pointer;
+    }
+    .back-btn:hover {
+        background: var(--ai-soft, var(--b3-theme-surface));
+    }
+    .detail-title {
+        font-size: 12.5px;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+    }
+    .grow {
+        flex: 1;
     }
     .field {
         display: block;
-        margin-bottom: 12px;
+        margin-bottom: 14px;
     }
     .field > span {
         display: block;
-        margin-bottom: 4px;
-        color: var(--b3-theme-on-surface);
+        margin-bottom: 5px;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
         font-size: 12px;
+        font-weight: 500;
     }
     input,
     textarea {
         width: 100%;
         box-sizing: border-box;
-        padding: 6px 8px;
-        border: 1px solid var(--b3-border-color);
-        border-radius: var(--b3-border-radius);
-        background: var(--b3-theme-background);
-        color: var(--b3-theme-on-background);
-        font-size: 13px;
+        padding: 8px 10px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-bg, var(--b3-theme-background));
+        color: var(--ai-ink, var(--b3-theme-on-background));
+        font-size: 12.5px;
         font-family: inherit;
         line-height: 1.6;
     }
+    input {
+        height: 34px;
+        padding: 0 10px;
+    }
     textarea {
         resize: vertical;
+        min-height: 140px;
     }
     input:focus,
     textarea:focus {
         outline: none;
-        border-color: var(--b3-theme-primary);
+        border-color: var(--ai-accent, var(--b3-theme-primary));
     }
     small {
         display: block;
-        margin-top: 4px;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.75;
-        font-size: 11px;
-        line-height: 1.7;
+        margin-top: 6px;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        opacity: 0.78;
+        font-size: 11.5px;
+        line-height: 1.5;
     }
     .vars {
         display: flex;
         flex-wrap: wrap;
-        gap: 4px;
+        gap: 6px;
     }
     .var {
-        padding: 3px 8px;
-        border: 1px solid var(--b3-border-color);
-        border-radius: 10px;
-        background: transparent;
-        color: var(--b3-theme-on-surface);
+        padding: 4px 9px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-soft, var(--b3-theme-surface));
+        color: var(--ai-ink, var(--b3-theme-on-background));
         cursor: pointer;
-        font-size: 11px;
-        font-family: monospace;
+        font-size: 11.5px;
+        font-family: var(--ai-mono, ui-monospace, monospace);
     }
     .var:hover {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
+        border-color: var(--ai-accent, var(--b3-theme-primary));
+        color: var(--ai-accent, var(--b3-theme-primary));
     }
-    .hint-box {
-        font-size: 11px;
-        line-height: 1.7;
-        color: var(--b3-theme-on-surface);
-        background: var(--b3-theme-surface);
-        padding: 8px 10px;
-        border-radius: var(--b3-border-radius);
-        margin-bottom: 10px;
+    .empty {
+        padding: 32px 12px;
+        text-align: center;
+        font-size: 12.5px;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        border: 1px dashed var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-md, 8px);
     }
     .list {
-        margin-bottom: 10px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-md, 8px);
+        overflow: hidden;
     }
     .item {
-        border: 1px solid var(--b3-border-color);
-        border-radius: var(--b3-border-radius);
-        padding: 8px 10px;
-        margin-bottom: 6px;
+        padding: 11px 12px;
+        border-bottom: 1px solid var(--ai-line, var(--b3-border-color));
+        background: var(--ai-bg, var(--b3-theme-background));
+    }
+    .item:last-child {
+        border-bottom: none;
     }
     .item-name {
         font-size: 13px;
-        margin-bottom: 3px;
+        font-weight: 600;
+        margin-bottom: 4px;
     }
     .item-preview {
-        font-size: 11px;
+        font-size: 12px;
         line-height: 1.5;
-        color: var(--b3-theme-on-surface);
-        opacity: 0.75;
-        margin-bottom: 6px;
+        color: var(--ai-muted, var(--b3-theme-on-surface));
+        opacity: 0.78;
+        margin-bottom: 8px;
         word-break: break-word;
     }
     .item-ops {
         display: flex;
-        gap: 4px;
+        align-items: center;
+        gap: 6px;
     }
     .mini {
-        padding: 2px 8px;
-        border: 1px solid var(--b3-border-color);
-        border-radius: var(--b3-border-radius);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 26px;
+        padding: 0 9px;
+        border: 1px solid var(--ai-line, var(--b3-border-color));
+        border-radius: var(--ai-r-sm, 6px);
         background: transparent;
-        color: var(--b3-theme-on-surface);
+        color: var(--ai-muted, var(--b3-theme-on-surface));
         cursor: pointer;
-        font-size: 11px;
+        font-size: 11.5px;
+        font-family: inherit;
+    }
+    .mini.icon {
+        width: 26px;
+        padding: 0;
     }
     .mini:disabled {
         opacity: 0.35;
         cursor: default;
     }
     .mini:hover:not(:disabled) {
-        border-color: var(--b3-theme-primary);
-        color: var(--b3-theme-primary);
+        border-color: var(--ai-accent, var(--b3-theme-primary));
+        color: var(--ai-accent, var(--b3-theme-primary));
+    }
+    .mini.danger {
+        border-color: transparent;
     }
     .mini.danger:hover {
-        border-color: var(--b3-theme-error);
-        color: var(--b3-theme-error);
+        border-color: transparent;
+        background: var(--ai-danger-soft, rgba(210, 60, 60, 0.1));
+        color: var(--ai-danger, var(--b3-theme-error));
+    }
+    .mini.danger-fill {
+        border-color: var(--ai-danger, var(--b3-theme-error));
+        background: var(--ai-danger, var(--b3-theme-error));
+        color: #fff;
+    }
+    .confirm-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 8px 10px;
+        border: 1px solid var(--ai-danger, var(--b3-theme-error));
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-danger-soft, rgba(210, 60, 60, 0.1));
+        font-size: 12px;
+    }
+    .confirm-btns {
+        display: flex;
+        gap: 6px;
     }
     button.primary {
         width: 100%;
-        padding: 8px;
+        height: 36px;
         border: none;
-        border-radius: var(--b3-border-radius);
-        background: var(--b3-theme-primary);
-        color: var(--b3-theme-on-primary);
-        cursor: pointer;
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-accent, var(--b3-theme-primary));
+        color: var(--ai-on-accent, var(--b3-theme-on-primary));
         font-size: 13px;
-    }
-    button.link {
-        border: none;
-        background: none;
-        color: var(--b3-theme-primary);
+        font-weight: 600;
+        font-family: inherit;
         cursor: pointer;
-        font-size: 12px;
-        padding: 0;
+    }
+    button.primary:hover {
+        filter: brightness(1.06);
     }
     .warn {
-        font-size: 11px;
-        line-height: 1.6;
-        color: var(--b3-theme-error);
         margin-bottom: 10px;
-    }
-    .mask {
-        position: absolute;
-        inset: 0;
-        background: rgba(0, 0, 0, 0.35);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        z-index: 10;
-    }
-    .dialog {
-        background: var(--b3-theme-background);
-        border-radius: var(--b3-border-radius);
-        padding: 16px;
-        max-width: 280px;
-        font-size: 13px;
-    }
-    .dialog p {
-        margin: 0 0 14px;
-        line-height: 1.6;
-    }
-    .dialog-btns {
-        display: flex;
-        justify-content: flex-end;
-        gap: 10px;
-    }
-    .danger-btn {
-        padding: 5px 14px;
-        border: none;
-        border-radius: var(--b3-border-radius);
-        background: var(--b3-theme-error);
-        color: #fff;
-        cursor: pointer;
+        padding: 7px 10px;
+        border-radius: var(--ai-r-sm, 6px);
+        background: var(--ai-danger-soft, rgba(210, 60, 60, 0.1));
         font-size: 12px;
+        line-height: 1.5;
+        color: var(--ai-danger, var(--b3-theme-error));
     }
 </style>

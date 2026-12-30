@@ -78,11 +78,11 @@ export class StdioMcpClient {
 
         // 子进程自己会发 'error'，不接住的话整个 Node 进程会崩
         child.on?.("error", (err: any) => {
+            if (!isCurrent()) return;
             const msg = String(err?.message || err);
             for (const [, w] of this.waiting) w.reject(new Error(msg));
             this.waiting.clear();
-            // 置空才能重连：否则 start() 会一直以为进程还活着
-            if (isCurrent()) this.child = null;
+            this.child = null;
         });
 
         child.stdout.on("data", (chunk: any) => {
@@ -169,7 +169,7 @@ export class StdioMcpClient {
         const result = await this.request("initialize", {
             protocolVersion: "2025-06-18",
             capabilities: {},
-            clientInfo: { name: "siyuan-ai-chat", version: "0.1.0" },
+            clientInfo: { name: "siyuan-ai-chat", version: "1.5.0" },
         });
 
         try {

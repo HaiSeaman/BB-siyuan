@@ -28,10 +28,6 @@ export class SseMcpClient {
 
     constructor(private opts: SseMcpClientOptions) {}
 
-    private timeout(ms: number): Promise<never> {
-        return new Promise((_, reject) => setTimeout(() => reject(new Error(`连接超时（${ms} 毫秒）`)), ms));
-    }
-
     /** 建立事件流，从中取出消息端点 */
     private async openStream(): Promise<void> {
         const timeoutMs = this.opts.timeoutMs ?? 15000;
@@ -174,20 +170,27 @@ export class SseMcpClient {
             ...(this.opts.headers || {}),
         };
 
-        const resp = await Promise.race([
-            this.opts.fetcher(this.messageUrl, {
-                method: "POST",
-                headers,
-                body: JSON.stringify(payload),
-            }),
-            this.timeout(timeoutMs),
-        ]);
+        let timer: any = null;
+        try {
+            const resp = await Promise.race([
+                this.opts.fetcher(this.messageUrl, {
+                    method: "POST",
+                    headers,
+                    body: JSON.stringify(payload),
+                }),
+                new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => reject(new Error(`连接超时（${timeoutMs} 毫秒）`)), timeoutMs);
+                }),
+            ]);
 
-        if (!resp.ok) {
-            const detail = await resp.text().catch(() => "");
-            throw new Error(`HTTP ${resp.status}${detail ? "：" + detail.slice(0, 160) : ""}`);
+            if (!resp.ok) {
+                const detail = await resp.text().catch(() => "");
+                throw new Error(`HTTP ${resp.status}${detail ? "：" + detail.slice(0, 160) : ""}`);
+            }
+            return resp.text();
+        } finally {
+            if (timer) clearTimeout(timer);
         }
-        return resp.text();
     }
 
     /** 发请求：既收 POST 直接响应，也等 GET 长连接推回来的结果 */
@@ -244,7 +247,7 @@ export class SseMcpClient {
         const result = await this.request("initialize", {
             protocolVersion: "2024-11-05",
             capabilities: {},
-            clientInfo: { name: "siyuan-ai-chat", version: "0.1.0" },
+            clientInfo: { name: "siyuan-ai-chat", version: "1.5.0" },
         });
 
         try {

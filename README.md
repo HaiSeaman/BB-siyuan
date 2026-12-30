@@ -1,12 +1,12 @@
 # SiYuan AI Chat + Image Panel
 
-An AI assistant panel for [SiYuan](https://b3log.org/siyuan/). It writes with you, and it **generates images** — saved automatically into the plugin's own folder.
+An AI assistant panel for [SiYuan](https://b3log.org/siyuan/). Chat with external APIs, **send replies or generated images straight into your notes**, and **chat with images (Vision)** inside a calm, native-feeling sidebar.
 
-> **It never touches your notes.** The plugin never inserts, edits, or overwrites note content. Answers stay in the panel; you copy them out yourself. Generated images live only in the plugin's data folder.
+> **Writes only when you ask.** The plugin never silently edits your notes. Content is written only when you click **Insert into note** / **Save as new note**, or approve an MCP write tool in the inline confirmation bar. Generated originals are kept in the plugin's `images/` folder.
 
-[中文说明](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Testing](docs/TESTING.md) · [Changelog](docs/CHANGELOG.md) · [v1.4.0 release notes](docs/RELEASE-v1.4.0.md)
+[中文说明](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.en.md) · [Testing](docs/TESTING.en.md) · [Changelog](docs/CHANGELOG.en.md) · [v1.5.0 release notes](docs/RELEASE-v1.5.0.en.md)
 
-Current version: **1.4.0**
+Current version: **1.5.0**
 
 ---
 
@@ -24,14 +24,16 @@ Features · Install · Quick start · Multiple APIs & multi-select models · Cha
 | **Multiple APIs** | Several endpoints (protocol + base URL + key + model list) side by side; switch from the top bar. |
 | **Multi-select models per API** | Tick the models you actually use; the top bar lists only those. Click a name to switch. |
 | **Pull models from the endpoint** | Calls `/models`. Chat models and image models are listed separately; embedding/speech models are filtered out with a count. |
-| **Image generation** | A painting model puts the panel into image mode. Four size tiers, ten ratios, optional reference image (img2img). |
+| **One-click note sync** | Text replies offer **Insert into note** and **Save as new note**; generated images upload to SiYuan `assets/` and insert as Markdown links. |
+| **Quote & Vision chat** | The **`Quote ▾`** menu attaches editor selection, current doc Markdown, or an image for multimodal Vision chat (OpenAI / Anthropic / Gemini). |
+| **Image generation** | `Chat | Image` segmented switch. Image controls (`Image folder / Upload / 2K / 16:9 / Polish`) appear cleanly only in image mode. |
 | **Images saved to disk** | Written into the plugin's `images/` folder. Survives closing the panel and reopening history. |
-| **One-click image folder** | The **Images** button on the control bar opens the folder in your file manager. |
+| **One-click image folder** | The **Image folder** button opens the folder in your file manager. |
 | **One-click prompt polish** | A chat model rewrites your one-liner into a proper Chinese image prompt. |
-| **Streaming replies** | Character-by-character on desktop, rendered as Markdown. |
+| **Streaming replies** | Character-by-character on desktop, rendered as Markdown with a `DOMParser` allowlist sanitizer. |
 | **Copy / resend** | Copy your message or the answer. Resend replaces the answer in place — no extra message. |
 | **Thinking levels** | Six levels, translated per vendor (GLM, DeepSeek, GPT/o, Claude, Gemini, Kimi, Qwen, MiniMax). |
-| **MCP tools** | HTTP, SSE, and local command transports. The model decides when to call a tool. |
+| **MCP tools** | HTTP, SSE, and local command transports, with inline confirmation before `isWriteLike` tool calls. |
 | **History** | Keeps the last 30 conversations; reopen, delete, or clear all. |
 | **Works on mobile** | Android/iOS SiYuan. Requests go through the SiYuan kernel, so no CORS problems. |
 | **Human-readable errors** | API and model errors are translated into plain advice. |
@@ -42,7 +44,7 @@ Features · Install · Quick start · Multiple APIs & multi-select models · Cha
 
 ### From the release zip
 
-1. Download `siyuan-plugin-ai-chat-v1.4.0.zip`.
+1. Download `siyuan-plugin-ai-chat-v1.5.0.zip`.
 2. In SiYuan: **Settings → Bazaar → Downloaded → Plugins → Install from package**, pick the zip.
 3. Enable "AI Chat" and restart SiYuan.
 

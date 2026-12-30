@@ -135,29 +135,20 @@ function props(over = {}) {
     };
 }
 
-console.log("「图片」按钮存在且在「上传」左边：");
+console.log("「图库目录」按钮在生图模式存在，「上传」在输入舱内：");
 {
     const { panel, $, $$, byText } = await mountFresh(props());
-    const texts = $$(".ctrl-bar .pill").map((p) => (p.textContent || "").trim());
-    ok("有「图片」按钮", texts.includes("图片"), JSON.stringify(texts));
-    ok("有「上传」按钮", texts.includes("上传"), JSON.stringify(texts));
-
-    const iThink = texts.findIndex((t) => t.startsWith("思考"));
-    const iFolder = texts.findIndex((t) => t === "图片");
-    const iUpload = texts.findIndex((t) => t === "上传");
-    ok("思考在最左", iThink === 0, JSON.stringify(texts));
-    ok("图片在思考右边", iFolder > iThink, JSON.stringify(texts));
-    ok("图片在上传左边", iFolder < iUpload, JSON.stringify(texts));
-    ok("顺序是 思考 → 图片 → 上传", iThink < iFolder && iFolder < iUpload, JSON.stringify(texts));
+    ok("有「图库目录」按钮", !!byText(".ctrl-bar.img .pill", "图库目录"), JSON.stringify($$(".ctrl-bar.img .pill").map((p) => p.textContent.trim())));
+    ok("输入舱有「上传」按钮", !!byText(".composer-shell.img .pill", "上传"), JSON.stringify($$(".composer-shell.img .pill").map((p) => p.textContent.trim())));
     panel.$destroy();
 }
 
-console.log("点「图片」会调用系统打开文件夹：");
+console.log("点「图库目录」会调用系统打开文件夹：");
 {
     openPathCalls = [];
     openPathResult = "";
     const { panel, $, byText, click } = await mountFresh(props());
-    click(byText(".ctrl-bar .pill", "图片"));
+    click(byText(".ctrl-bar.img .pill", "图库目录"));
     await tick(30);
 
     ok("调用了 shell.openPath", openPathCalls.length === 1, "调用次数 " + openPathCalls.length);
@@ -173,7 +164,7 @@ console.log("打开失败时要说清楚：");
     openPathCalls = [];
     openPathResult = "没有权限";
     const { panel, $, byText, click } = await mountFresh(props());
-    click(byText(".ctrl-bar .pill", "图片"));
+    click(byText(".ctrl-bar.img .pill", "图库目录"));
     await tick(30);
     ok("失败时给出原因", /打不开/.test($(".status")?.textContent || ""), $(".status")?.textContent);
     ok("失败时也给出路径", /petal/.test($(".status")?.textContent || ""), $(".status")?.textContent);
@@ -185,7 +176,7 @@ console.log("手机端（没有 require）要说清不能打开：");
     const savedRequire = window.require;
     delete window.require;
     const { panel, $, byText, click } = await mountFresh(props());
-    click(byText(".ctrl-bar .pill", "图片"));
+    click(byText(".ctrl-bar.img .pill", "图库目录"));
     await tick(30);
     ok("手机端说明不能打开", /手机端|不能直接打开/.test($(".status")?.textContent || ""), $(".status")?.textContent);
     ok("手机端仍给出路径", /petal/.test($(".status")?.textContent || ""), $(".status")?.textContent);
@@ -193,28 +184,29 @@ console.log("手机端（没有 require）要说清不能打开：");
     panel.$destroy();
 }
 
-console.log("尺寸下拉里有四档，且显示的是新基准：");
+console.log("尺寸下拉里有四档，且菜单显示新基准换算结果：");
 {
     const { panel, $, $$, byText, click } = await mountFresh(props());
-    click(byText(".ctrl-bar .pill", "2K"));
+    click(byText(".composer-shell.img .pill", "2K"));
     await tick();
-    const items = $$(".ctrl-bar .menu .menu-item").map((b) => (b.textContent || "").trim());
+    const menu = $(".composer-shell.img .menu");
+    const items = $$(".composer-shell.img .menu .menu-item").map((b) => (b.textContent || "").trim());
     ok("有四档", items.length === 4, JSON.stringify(items));
     ok("有 1K", items.some((t) => t.startsWith("1K")));
     ok("有 2K", items.some((t) => t.startsWith("2K")));
     ok("有 4K", items.some((t) => t.startsWith("4K")));
     ok("有 4K+", items.some((t) => t.startsWith("4K+")));
     ok("2K 那项写着长边 2560", items.some((t) => t.startsWith("2K") && t.includes("2560")), JSON.stringify(items));
-
-    // 控制条右边显示的像素应该是 2560 × 1440
-    ok("控制条显示 2560 × 1440", ($(".ctrl-bar")?.textContent || "").includes("2560 × 1440"), $(".ctrl-bar")?.textContent);
+    ok("菜单底部显示 2560 × 1440", (menu?.textContent || "").includes("2560 × 1440"), menu?.textContent);
     panel.$destroy();
 }
 
 console.log("1K + 16:9 应该正好 1920×1080：");
 {
     const { panel, $, byText, click } = await mountFresh(props({ imageSize: "1K", imageRatio: "16:9" }));
-    ok("控制条显示 1920 × 1080", ($(".ctrl-bar")?.textContent || "").includes("1920 × 1080"), $(".ctrl-bar")?.textContent);
+    click(byText(".composer-shell.img .pill", "1K"));
+    await tick();
+    ok("菜单底部显示 1920 × 1080", ($(".composer-shell.img .menu")?.textContent || "").includes("1920 × 1080"), $(".composer-shell.img .menu")?.textContent);
     panel.$destroy();
 }
 

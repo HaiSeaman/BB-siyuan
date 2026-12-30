@@ -2,7 +2,8 @@
 import { build } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { parseHTML } from "linkedom";
-import { mkdirSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -23,10 +24,12 @@ function ok(name, cond, extra = "") {
     }
 }
 
-// 读真实 dataDir
-const conf = JSON.parse(readFileSync("Z:/siyuan/conf/conf.json", "utf8"));
-const realDataDir = conf.system.dataDir;
-console.log("真实 dataDir:", realDataDir);
+// 用系统临时目录造一个隔离的真实 dataDir，任何机器都能跑通
+const tempRoot = mkdtempSync(join(tmpdir(), "bb-siyuan-realpath-"));
+const realDataDir = join(tempRoot, "data");
+const want = join(realDataDir, "storage", "petal", "siyuan-plugin-ai-chat", "images");
+mkdirSync(want, { recursive: true });
+console.log("临时 dataDir:", realDataDir);
 
 const { window, document } = parseHTML("<!doctype html><html><body></body></html>");
 globalThis.window = window;
@@ -108,7 +111,7 @@ const panel = new mod.default({
             lastChatModel: "",
             imageSize: "2K",
             imageRatio: "16:9",
-            imageModels: [],
+            imageModels: ["gpt-image-2.6-sunburst"],
         },
         persist: () => {},
         initialTemplates: [],
@@ -123,20 +126,21 @@ const panel = new mod.default({
 
 const $ = (s) => host.querySelector(s);
 const $$ = (s) => Array.from(host.querySelectorAll(s));
-const byText = (t) => $$(".ctrl-bar .pill").find((e) => (e.textContent || "").trim() === t);
+const byText = (t) => $$(".ctrl-bar.img .pill").find((e) => (e.textContent || "").trim() === t);
 
-console.log("\n点「图片」按钮：");
-const btn = byText("图片");
-ok("找得到「图片」按钮", !!btn, $$(".ctrl-bar .pill").map((e) => e.textContent.trim()).join("|"));
+console.log("\n点「图库目录」按钮：");
+const btn = byText("图库目录");
+ok("找得到「图库目录」按钮", !!btn, $$(".ctrl-bar.img .pill").map((e) => e.textContent.trim()).join("|"));
 btn.dispatchEvent(new window.Event("click", { bubbles: true }));
 await new Promise((r) => setTimeout(r, 60));
 
-const want = "Z:\\siyuan\\data\\storage\\petal\\siyuan-plugin-ai-chat\\images";
 ok("调用了 openPath", opened.length === 1, "次数 " + opened.length);
-ok("传的路径完全正确", opened[0] === want, opened[0]);
-ok("路径里没有 data\\data", !(opened[0] || "").includes("data\\data"), opened[0]);
+ok("传的路径完全正确", opened[0] === want, opened[0] + " vs " + want);
+ok("路径里没有双层 data", !(opened[0] || "").includes(join("data", "data")), opened[0]);
 ok("真实目录存在", existsSync(want));
 ok("状态栏说已打开", /已打开/.test($(".status")?.textContent || ""), $(".status")?.textContent);
+
+try { rmSync(tempRoot, { recursive: true, force: true }); } catch {}
 
 console.log("");
 console.log(`结果：通过 ${pass} 项，失败 ${fail} 项`);

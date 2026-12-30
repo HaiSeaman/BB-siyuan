@@ -28,7 +28,7 @@ export function endpointFor(protocol: Protocol, baseURL: string, model = ""): st
         // 模型名为空时拼出来的是 /models/:streamGenerateContent，必然 404。
         // 直接用标记让上层报一句人话，而不是发一个畸形地址出去。
         if (!model.trim()) return head + "/v1beta/models/__MISSING_MODEL__:streamGenerateContent?alt=sse";
-        return `${head}/v1beta/models/${model.trim()}:streamGenerateContent?alt=sse`;
+        return `${head}/v1beta/models/${encodeURIComponent(model.trim())}:streamGenerateContent?alt=sse`;
     }
     if (base.endsWith("/chat/completions")) return base;
     return base + "/chat/completions";
@@ -75,14 +75,41 @@ export interface ToolSpec {
     function: { name: string; description: string; parameters: any };
 }
 
+function isOpenAiReasoningTokenModel(model: string): boolean {
+    const m = String(model || "").split("/").pop()!.toLowerCase();
+    return /^(o\d|gpt-5)/.test(m);
+}
+
+function toOpenAiMessages(messages: ChatMessage[]): any[] {
+    return messages.map((m: any) => {
+        if (m?.role === "user" && Array.isArray(m.images) && m.images.length) {
+            const parts: any[] = [];
+            if (typeof m.content === "string" && m.content) parts.push({ type: "text", text: m.content });
+            for (const img of m.images) {
+                parts.push({
+                    type: "image_url",
+                    image_url: { url: `data:${img.mime};base64,${img.dataBase64}` },
+                });
+            }
+            return { role: "user", content: parts };
+        }
+        return m;
+    });
+}
+
 function openaiBody(cfg: ChatConfig, messages: ChatMessage[], tools: ToolSpec[]): Record<string, any> {
+    const useCompletionTokens = isOpenAiReasoningTokenModel(cfg.model);
     const body: Record<string, any> = {
         model: cfg.model,
-        messages,
-        temperature: cfg.temperature,
-        max_tokens: cfg.maxTokens,
+        messages: toOpenAiMessages(messages),
         stream: true,
     };
+    if (useCompletionTokens) {
+        body.max_completion_tokens = cfg.maxTokens;
+    } else {
+        body.temperature = cfg.temperature;
+        body.max_tokens = cfg.maxTokens;
+    }
     const effort = effortFor(cfg.model, cfg.thinking);
     if (effort) body.reasoning_effort = effort;
     if (tools.length) body.tools = tools;
@@ -152,12 +179,26 @@ function anthropicBody(
         }
 
         const text = String(m.content ?? "");
+        const imgs = Array.isArray(m.images) ? m.images : [];
+        const userBlocks: any[] = imgs.map((img: any) => ({
+            type: "image",
+            source: { type: "base64", media_type: img.mime, data: img.dataBase64 },
+        }));
+        if (text || !userBlocks.length) userBlocks.push({ type: "text", text });
+
         const last = merged[merged.length - 1];
         if (last && last.role === "user") {
-            if (typeof last.content === "string") last.content = (last.content + "\n\n" + text) || text;
-            else last.content.push({ type: "text", text });
+            if (typeof last.content === "string") {
+                if (imgs.length) {
+                    last.content = [{ type: "text", text: last.content }, ...userBlocks];
+                } else {
+                    last.content = (last.content + "\n\n" + text) || text;
+                }
+            } else {
+                last.content.push(...userBlocks);
+            }
         } else {
-            merged.push({ role: "user", content: text });
+            merged.push({ role: "user", content: imgs.length ? userBlocks : text });
         }
     }
 
@@ -251,7 +292,22 @@ function geminiBody(
             continue;
         }
 
-        contents.push({ role: "user", parts: [{ text: String(m.content ?? "") }] });
+        const userParts: any[] = [];
+        if (Array.isArray(m.images)) {
+            for (const img of m.images) {
+                userParts.push({ inlineData: { mimeType: img.mime, data: img.dataBase64 } });
+            }
+        }
+        const text = String(m.content ?? "");
+        if (text || !userParts.length) userParts.push({ text });
+
+        // Gemini 要求 user/model 严格交替，合并连续的 user 回合
+        const prev = contents[contents.length - 1];
+        if (prev?.role === "user" && !prev.parts.every((p: any) => p.functionResponse)) {
+            prev.parts.push(...userParts);
+        } else {
+            contents.push({ role: "user", parts: userParts });
+        }
     }
 
     const generationConfig: Record<string, any> = {
@@ -283,7 +339,8 @@ function geminiBody(
 }
 
 function geminiThinkingLevel(level: ThinkingLevel): string | undefined {
-    if (level === "off" || level === "minimal" || level === "low") return "LOW";
+    if (level === "off") return undefined;
+    if (level === "minimal" || level === "low") return "LOW";
     if (level === "medium") return "MEDIUM";
     return "HIGH";
 }
@@ -348,15 +405,20 @@ export class ProviderParser {
         for (const payload of this.line.flush()) this.handle(payload);
     }
 
-    /** 流结束后取工具调用；参数坏掉的兜底成空对象，别让整次请求白跑 */
-    toolCalls(): { id: string; name: string; args: Record<string, unknown> }[] {
+    /** 流结束后取工具调用；参数 JSON 损坏时带 argsError 标记，交回上层让模型重试而不是静默执行空参数 */
+    toolCalls(): { id: string; name: string; args: Record<string, unknown>; argsError?: string }[] {
         return this.calls
             .filter((c) => c.name)
-            .map((c) => ({
-                id: c.id,
-                name: c.name,
-                args: parseArgs(c.argsText),
-            }));
+            .map((c) => {
+                const parsed = parseArgsStrict(c.argsText);
+                const row: { id: string; name: string; args: Record<string, unknown>; argsError?: string } = {
+                    id: c.id,
+                    name: c.name,
+                    args: parsed.args,
+                };
+                if (parsed.error) row.argsError = parsed.error;
+                return row;
+            });
     }
 
     private handle(payload: string) {
@@ -475,14 +537,14 @@ export class ProviderParser {
     }
 }
 
-function parseArgs(text: string): Record<string, unknown> {
-    if (!text || !text.trim()) return {};
+function parseArgsStrict(text: string): { args: Record<string, unknown>; error?: string } {
+    if (!text || !text.trim()) return { args: {} };
     try {
         const v = JSON.parse(text);
-        return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+        if (v && typeof v === "object" && !Array.isArray(v)) return { args: v };
+        return { args: {}, error: "工具参数不是 JSON 对象" };
     } catch {
-        // 模型偶尔会吐坏参数，宁可当空参数也不让整次请求失败
-        return {};
+        return { args: {}, error: "工具参数 JSON 解析失败：" + text.slice(0, 120) };
     }
 }
 

@@ -3,10 +3,13 @@
  * 目的不是精确计数，而是「明显超了就说一声」，别让用户等半天才收到 400。
  */
 
-/** 中文约 1 字 1 token，英文约 4 字符 1 token，取中位数 /2 */
+/** 中文/全角约 1 字 1 token，英文/ASCII 约 4 字符 1 token，避免长英文被高估 2 倍 */
 export function estimateTokens(text: string | null | undefined): number {
     if (!text) return 0;
-    return Math.ceil(text.length / 2);
+    const s = String(text);
+    const cjk = (s.match(/[\u3000-\u9fff\uf900-\ufaff]/g) || []).length;
+    const rest = s.length - cjk;
+    return Math.ceil(cjk + rest / 4);
 }
 
 /**

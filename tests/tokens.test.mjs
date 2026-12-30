@@ -24,8 +24,9 @@ console.log("基础：");
 check("空串 0", estimateTokens(""), 0);
 check("null 当 0", estimateTokens(null), 0);
 check("undefined 当 0", estimateTokens(undefined), 0);
-check("10 个字符约 5", estimateTokens("1234567890"), 5);
-check("中文按字算", estimateTokens("今天开会讨论了计划"), 5);
+check("10 个英文字符约 3", estimateTokens("1234567890"), 3);
+check("中文按字算（9 个字 = 9）", estimateTokens("今天开会讨论了计划"), 9);
+check("中英混合按各自比例估", estimateTokens("AI笔记1234"), Math.ceil(2 + 6 / 4));
 
 console.log("判断是否超长：");
 check("小请求不超", isTooLong(1000, 64000), false);

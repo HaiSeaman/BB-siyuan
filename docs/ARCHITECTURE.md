@@ -2,9 +2,9 @@
 
 > 面向要改这个插件的人（包括以后的我）。读完能知道：数据长什么样、请求怎么发出去、生图怎么落地、哪些地方有坑不能碰。
 
-当前版本：**1.4.0** ｜ [English](ARCHITECTURE.en.md)
+当前版本：**1.5.0** ｜ [English](ARCHITECTURE.en.md)
 
-**相关文档：** [功能说明（中文）](../README.zh-CN.md) ｜ [Features (English)](../README.md) ｜ [测试指南](TESTING.md) ｜ [版本记录](CHANGELOG.md) ｜ [发布说明](RELEASE-v1.4.0.md)
+**相关文档：** [功能说明（中文）](../README.zh-CN.md) ｜ [Features (English)](../README.md) ｜ [测试指南](TESTING.md) ｜ [版本记录](CHANGELOG.md) ｜ [发布说明](RELEASE-v1.5.0.md)
 
 ---
 
@@ -25,25 +25,31 @@
 - 网络全部收在 `src/net.ts` 一个文件里，界面只调 `streamChat` / `fetchOnce` / `fetchBinary`。
 - `src/ui/*.svelte` 只负责显示和交互，业务判断都下沉到 `.ts`。
 
-### 模块地图（v1.4.0）
+### 模块地图（v1.5.0）
 
 | 文件 | 职责 | 纯逻辑 |
 |---|---|---|
-| `index.ts` | 插件入口、停靠栏、菜单、手机端打开逻辑 | 否 |
-| `net.ts` | 三条请求通道 | 否（碰 window） |
-| `providers.ts` | 三种对话协议的请求构造与 SSE 解析 | 是 |
-| `settings.ts` | 设置 store、唯一保存路径、`chatApiFor` | 是（用 svelte/store） |
+| `index.ts` | 插件入口、停靠栏、二级右键菜单（带选中文字）、手机端打开逻辑、`onunload` 落盘 | 否 |
+| `net.ts` | 三条请求通道（含非 2xx 错误体缓冲、UTF-8 flush 与手机端二进制保护） | 否（碰 window） |
+| `providers.ts` | 三种对话协议的请求构造（含 Vision 多模态与推理模型参数）与 SSE 解析（含 `argsError`） | 是 |
+| `settings.ts` | 设置 store、唯一保存路径（含 `flushSettings()`）、`chatApiFor` | 是（用 svelte/store） |
 | `apis.ts` | API 配置、模型清单、**聊天/画图/不可用三分类** | 是 |
 | `thinking.ts` | 六档思考 → 各厂商参数 | 是 |
-| `image.ts` | **生图**：尺寸换算、接口地址、multipart、返回解析 | 是 |
-| `image-store.ts` | **图片文件**：存/读/删/打开文件夹、**字节嗅探** | 是 |
+| `image.ts` | **生图**：尺寸换算、接口地址、multipart（文件名转义）、防撞名、返回解析 | 是 |
+| `image-store.ts` | **图片文件**：`safeImageRel` 路径守卫、存/读/删/跨平台打开文件夹、**字节嗅探** | 是 |
+| `siyuan-bridge.ts` | **思源桥接层**：读取选区/文档、插入光标/文档末尾、存为新笔记、上传 `assets/` | 否（可注入 `fetch` 单测） |
 | `inline-image.ts` | 从回复正文里抽出 markdown 图片 | 是 |
 | `optimize.ts` | 提示词优化的系统提示与结果清洗 | 是 |
-| `sessions.ts` | 历史对话（图片只记路径） | 是 |
-| `migrate.ts` | 老配置迁移 | 是 |
+| `sessions.ts` | 历史对话（图片只记安全单层路径） | 是 |
+| `migrate.ts` | 老配置迁移（复用 `image.ts` 枚举） | 是 |
 | `template.ts` / `templates.ts` / `turnplan.ts` | 模板与请求组装 | 是 |
-| `tokens.ts` / `errors.ts` | token 粗估、报错翻译 | 是 |
-| `mcp-*.ts` / `tool-loop.ts` | MCP 各传输层与工具循环 | 大部分是 |
+| `tokens.ts` / `errors.ts` | CJK/ASCII 区分 token 粗估、报错翻译 | 是 |
+| `mcp-*.ts` / `tool-loop.ts` | MCP 各传输层、`isWriteLike` 写保护与工具循环 | 大部分是 |
+
+> **v1.5.0 UI 与安全要点：**
+> - `src/ui/ChatPanel.svelte` 采用 scoped `--ai-*` 设计令牌、方案 A 模式分流、一体化输入舱与全高覆盖抽屉（`.picker-layer` 仍保留 `top: 40px; pointer-events: none` 安全边界）。
+> - `src/ui/Settings.svelte` 改为「API 与模型 / 对话参数」双 Tab + 主从列表编辑 + 行式模型清单（`⋯` 菜单）+ API Key 显隐切换。
+> - `sanitizeHtml` 已由正则升级为 `DOMParser` 白名单清洗；`execTool` 接入 `isWriteLike()` 内联确认条；`copyImage` 改用 `<canvas>` 真正转码 PNG。
 
 ---
 

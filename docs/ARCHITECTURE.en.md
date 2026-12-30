@@ -2,9 +2,9 @@
 
 > For anyone changing this plugin (including future me). After reading you will know: what the data looks like, how requests leave the machine, how image generation lands on disk, and which spots are traps.
 
-Current version: **1.4.0** ｜ [中文版](ARCHITECTURE.md)
+Current version: **1.5.0** ｜ [中文版](ARCHITECTURE.md)
 
-**Related:** [Features (English)](../README.md) ｜ [功能说明（中文）](../README.zh-CN.md) ｜ [Testing](TESTING.en.md) ｜ [Changelog](CHANGELOG.en.md) ｜ [Release notes](RELEASE-v1.4.0.en.md)
+**Related:** [Features (English)](../README.md) ｜ [功能说明（中文）](../README.zh-CN.md) ｜ [Testing](TESTING.en.md) ｜ [Changelog](CHANGELOG.en.md) ｜ [Release notes](RELEASE-v1.5.0.en.md)
 
 ---
 
@@ -25,25 +25,31 @@ SiYuan
 - All networking lives in `src/net.ts`. The UI only calls `streamChat` / `fetchOnce` / `fetchBinary`.
 - `src/ui/*.svelte` handles display and interaction only; decisions live in `.ts`.
 
-### Module map (v1.4.0)
+### Module map (v1.5.0)
 
 | File | Responsibility | Pure |
 |---|---|---|
-| `index.ts` | Entry, dock, menus, mobile opening logic | No |
-| `net.ts` | Three request channels | No |
-| `providers.ts` | Request building and SSE parsing for three chat protocols | Yes |
-| `settings.ts` | Settings store, the single save path, `chatApiFor` | Yes |
+| `index.ts` | Entry, dock, nested context menu (with selection), mobile open, `flushSettings` | No |
+| `net.ts` | Three request channels (non-2xx error buffering, UTF-8 flush, binary guard) | No |
+| `providers.ts` | Three chat protocols (Vision multimodal + reasoning model params) & SSE parsing (`argsError`) | Yes |
+| `settings.ts` | Settings store, single save path (`flushSettings`), `chatApiFor` | Yes |
 | `apis.ts` | API configs, model pulling, **three-way classification** | Yes |
 | `thinking.ts` | Six thinking levels → per-vendor parameters | Yes |
-| `image.ts` | **Generation**: sizing, endpoints, multipart, parsing | Yes |
-| `image-store.ts` | **Image files**: save/load/delete/open folder, **magic-byte sniffing** | Yes |
+| `image.ts` | **Generation**: sizing, endpoints, escaped multipart, collision-proof names, parsing | Yes |
+| `image-store.ts` | **Image files**: `safeImageRel` guard, save/load/delete, cross-platform open, **magic-byte sniffing** | Yes |
+| `siyuan-bridge.ts` | **SiYuan bridge**: selection/doc read, cursor/end insert, create doc, `assets/` upload | No (injectable `fetch`) |
 | `inline-image.ts` | Extract markdown images from reply text | Yes |
 | `optimize.ts` | System prompt and cleanup for prompt polishing | Yes |
-| `sessions.ts` | History (image paths only) | Yes |
-| `migrate.ts` | Legacy config migration | Yes |
+| `sessions.ts` | History (safe single-level image paths only) | Yes |
+| `migrate.ts` | Legacy config migration (reuses `image.ts` enums) | Yes |
 | `template.ts` / `templates.ts` / `turnplan.ts` | Templates and request assembly | Yes |
-| `tokens.ts` / `errors.ts` | Token estimate, error translation | Yes |
-| `mcp-*.ts` / `tool-loop.ts` | MCP transports and the tool loop | Mostly |
+| `tokens.ts` / `errors.ts` | CJK/ASCII token estimate, error translation | Yes |
+| `mcp-*.ts` / `tool-loop.ts` | MCP transports, `isWriteLike` guard, and tool loop | Mostly |
+
+> **v1.5.0 UI & security notes:**
+> - `src/ui/ChatPanel.svelte` uses scoped `--ai-*` tokens, Scheme A mode-split controls, a unified composer shell, and full-height drawers (preserving `.picker-layer` `top: 40px; pointer-events: none`).
+> - `src/ui/Settings.svelte` uses `APIs & Models` / `Parameters` tabs, a master-detail service list, single-row model items (`⋯` overflow menu), and an API key visibility toggle.
+> - `sanitizeHtml` now uses a `DOMParser` allowlist sanitizer; `execTool` gates `isWriteLike()` calls behind inline confirmation; `copyImage` transcodes non-PNG images via `<canvas>`.
 
 ---
 

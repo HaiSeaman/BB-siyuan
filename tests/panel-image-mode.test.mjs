@@ -256,10 +256,11 @@ console.log("默认状态（当前是聊天模型）：");
     const { panel, $, $$, byText } = await mountFresh(makeProps().props);
     ok("渲染出面板", !!$(".panel"));
     ok("没有生图提示条", !$(".img-banner"));
-    ok("提示词条还在", !!$(".tpl-bar"));
-    ok("控制条里有「🎨 生图」按钮", !!byText(".pill", "生图"));
-    ok("对话模式下 4 个按钮也在（主人要求常驻）", !!byText(".pill", "上传"));
-    ok("对话模式下有思考按钮", !!byText(".pill", "思考："));
+    ok("对话模式收起顶部冗余提示词条", !$(".tpl-bar"));
+    ok("模式切换里有「生图」", !!byText(".ctrl-bar .mode-tab", "生图"));
+    ok("对话模式有紧凑模板按钮", !!byText(".tpl-btn", "模板"));
+    ok("对话模式收起生图参数", !byText(".composer-shell .pill", "上传"));
+    ok("对话模式下有思考按钮", !!byText(".composer-shell .pill", "思考："));
     ok("发送按钮写着「发送」", (byText(".compose button", "发送")?.textContent || "").trim() === "发送");
     panel.$destroy();
 }
@@ -317,24 +318,20 @@ console.log("生图控制条的四个按钮：");
     const { panel, $, $$, byText, click } = await mountFresh(imgProps);
 
     ok("当前是画图模型时直接就是生图模式", !!$(".img-banner"));
-    const pills = $$(".ctrl-bar.img .pill");
     ok("生图控制条存在", !!$(".ctrl-bar.img"), "没找到 .ctrl-bar.img");
-    ok("第一个是思考档位（4 个按钮在它右边）", (pills[0]?.textContent || "").includes("思考"), pills[0]?.textContent);
-    ok("有「上传」按钮", !!byText(".ctrl-bar.img .pill", "上传"));
-    ok("有「2K」按钮", !!byText(".ctrl-bar.img .pill", "2K"));
-    ok("有「16:9」按钮", !!byText(".ctrl-bar.img .pill", "16:9"));
-    ok("有「优化」按钮", !!byText(".ctrl-bar.img .pill", "优化"));
-    ok("生图模式下思考档位还在（按钮排在它右边）", !!byText(".ctrl-bar.img .pill", "思考"));
+    ok("控制条有「图库目录」按钮", !!byText(".ctrl-bar.img .pill", "图库目录"));
+    const pills = $$(".composer-shell.img .compose-tools .pill");
+    ok("有「上传」按钮", !!byText(".composer-shell.img .pill", "上传"));
+    ok("有「2K」按钮", !!byText(".composer-shell.img .pill", "2K"));
+    ok("有「16:9」按钮", !!byText(".composer-shell.img .pill", "16:9"));
+    ok("有「优化」按钮", !!byText(".composer-shell.img .pill", "优化"));
 
-    // 按钮顺序要符合主人说的「思考强度左边依次是 上传 / 大小 / 尺寸 / 优化」
     const texts = pills.map((p) => (p.textContent || "").trim());
-    const iThink = texts.findIndex((t) => t.startsWith("思考"));
     const iUpload = texts.findIndex((t) => t === "上传");
     const iSize = texts.findIndex((t) => t.startsWith("2K"));
     const iRatio = texts.findIndex((t) => t.startsWith("16:9"));
     const iOpt = texts.findIndex((t) => t === "优化");
-    ok("思考在最左", iThink === 0, JSON.stringify(texts));
-    ok("4 个按钮排在思考右边，顺序 上传 → 大小 → 尺寸 → 优化", iUpload > iThink && iUpload < iSize && iSize < iRatio && iRatio < iOpt, JSON.stringify(texts));
+    ok("顺序是 上传 → 大小 → 尺寸 → 优化", iUpload === 0 && iUpload < iSize && iSize < iRatio && iRatio < iOpt, JSON.stringify(texts));
     panel.$destroy();
 }
 
@@ -366,11 +363,11 @@ console.log("点「大小」：");
     const { panel, $, $$, byText, click } = await mountFresh(imageModeProps());
     ok("进来就是生图模式", !!$(".img-banner"));
 
-    click(byText(".ctrl-bar.img .pill", "2K"));
+    click(byText(".composer-shell.img .pill", "2K"));
     await tick();
-    const menu = $(".ctrl-bar.img .menu");
+    const menu = $(".composer-shell.img .menu");
     ok("菜单弹出来了", !!menu);
-    const items = $$(".ctrl-bar.img .menu .menu-item").map((b) => (b.textContent || "").trim());
+    const items = $$(".composer-shell.img .menu .menu-item").map((b) => (b.textContent || "").trim());
     ok("有四个档位（含 4K+）", items.length === 4, JSON.stringify(items));
     ok("有 1K", items.some((t) => t.startsWith("1K")));
     ok("有 2K", items.some((t) => t.startsWith("2K")));
@@ -379,11 +376,11 @@ console.log("点「大小」：");
     ok("菜单里显示了换算后的像素", (menu?.textContent || "").includes("2560"), menu?.textContent);
 
     // 点 4K：要真的换成 4K，并且菜单关掉
-    const fourK = $$(".ctrl-bar.img .menu .menu-item").find((b) => (b.textContent || "").trim().startsWith("4K"));
+    const fourK = $$(".composer-shell.img .menu .menu-item").find((b) => (b.textContent || "").trim().startsWith("4K"));
     click(fourK);
     await tick();
-    ok("点了 4K 之后菜单关了", !$(".ctrl-bar.img .menu"));
-    ok("按钮文字变成 4K", (byText(".ctrl-bar.img .pill", "4K")?.textContent || "").includes("4K"));
+    ok("点了 4K 之后菜单关了", !$(".composer-shell.img .menu"));
+    ok("按钮文字变成 4K", (byText(".composer-shell.img .pill", "4K")?.textContent || "").includes("4K"));
     panel.$destroy();
 }
 
@@ -398,22 +395,24 @@ console.log("点「尺寸」：");
     };
     const { panel, $, $$, byText, click } = await mountFresh(props);
 
-    click(byText(".ctrl-bar.img .pill", "16:9"));
+    click(byText(".composer-shell.img .pill", "16:9"));
     await tick();
-    const ratioMenu = $(".ctrl-bar.img .ratio-menu");
+    const ratioMenu = $(".composer-shell.img .ratio-menu");
     ok("比例菜单弹出来了", !!ratioMenu);
-    const ratios = $$(".ctrl-bar.img .ratio-menu .menu-item").map((b) => (b.textContent || "").trim());
+    const ratios = $$(".composer-shell.img .ratio-menu .menu-item").map((b) => (b.textContent || "").trim());
     ok("有 10 种比例", ratios.length === 10, "实际 " + ratios.length + "：" + JSON.stringify(ratios));
     for (const want of ["1:1", "4:3", "9:16", "16:9", "3:2", "21:9"]) {
         ok("比例里有 " + want, ratios.includes(want), JSON.stringify(ratios));
     }
 
-    // 点 1:1 → 2K 应该是 2048×2048
-    const oneOne = $$(".ctrl-bar.img .ratio-menu .menu-item").find((b) => (b.textContent || "").trim() === "1:1");
+    // 点 1:1 → 2K 是 2560×2560
+    const oneOne = $$(".composer-shell.img .ratio-menu .menu-item").find((b) => (b.textContent || "").trim() === "1:1");
     click(oneOne);
     await tick();
-    ok("点完菜单关了", !$(".ctrl-bar.img .ratio-menu"));
-    ok("控制条上显示了新像素（2K+1:1 = 2560×2560）", ($(".ctrl-bar.img")?.textContent || "").includes("2560 × 2560"), $(".ctrl-bar.img")?.textContent);
+    ok("点完菜单关了", !$(".composer-shell.img .ratio-menu"));
+    click(byText(".composer-shell.img .pill", "2K"));
+    await tick();
+    ok("菜单底部显示新像素（2K+1:1 = 2560×2560）", ($(".composer-shell.img .menu")?.textContent || "").includes("2560 × 2560"), $(".composer-shell.img .menu")?.textContent);
     panel.$destroy();
 }
 
@@ -423,8 +422,8 @@ console.log("4K + 1:1 在画图模型上会被换成官方尺寸：");
     const props = imageModeProps();
     props.initialSettings = { ...props.initialSettings, imageSize: "4K", imageRatio: "1:1" };
     const { panel, $ } = await mountFresh(props);
-    const text = $(".ctrl-bar.img")?.textContent || "";
-    ok("控制条上提示已换", /已换/.test(text), text);
+    const text = $(".composer-shell.img")?.textContent || "";
+    ok("输入舱提示已换", /已换/.test(text), text);
     ok("提示里写了换成了什么（gpt-image-1 的某档官方尺寸）", /1536 × 1024|1024 × 1536|1024 × 1024/.test(text), text);
     panel.$destroy();
 }
@@ -460,13 +459,13 @@ console.log("点「上传」后选一张图：");
     ok("选好之后状态栏说已选参考图", /参考图/.test($(".status")?.textContent || ""), $(".status")?.textContent);
     ok("出现参考图对应的操作条", !!$(".ref-bar"));
     ok("条上写了文件名", ($(".ref-name")?.textContent || "").includes("cat.png"), $(".ref-name")?.textContent);
-    ok("上传按钮变成「换图」", !!byText(".ctrl-bar.img .pill", "换图"));
+    ok("上传按钮变成「换图」", !!byText(".composer-shell.img .pill", "换图"));
 
     // 去掉参考图
     click($(".ref-x"));
     await tick();
     ok("点 × 之后参考图没了", !$(".ref-bar .ref-name"));
-    ok("按钮变回「上传」", !!byText(".ctrl-bar.img .pill", "上传"));
+    ok("按钮变回「上传」", !!byText(".composer-shell.img .pill", "上传"));
     panel.$destroy();
 }
 
@@ -493,7 +492,7 @@ console.log("点「优化」：");
     ok("只有画图模型时自动就是生图模式", !!$(".img-banner"));
     type($("#compose-input"), "一只猫");
     const before = calls.length;
-    click(byText(".ctrl-bar.img .pill", "优化"));
+    click(byText(".composer-shell.img .pill", "优化"));
     await tick2();
     ok("提示说要用聊天模型", /聊天模型/.test($(".status")?.textContent || ""), $(".status")?.textContent);
     ok("没有偷偷把画图模型拿去优化", !/失败：.*gpt-image/.test($(".status")?.textContent || ""));
@@ -506,7 +505,7 @@ console.log("点「优化」：");
 console.log("输入框为空时点优化：");
 {
     const { panel, $, byText, click } = await mountFresh(imageModeProps());
-    click(byText(".ctrl-bar.img .pill", "优化"));
+    click(byText(".composer-shell.img .pill", "优化"));
     await tick2();
     ok("提示先写内容", /先写/.test($(".status")?.textContent || ""), $(".status")?.textContent);
     panel.$destroy();
@@ -615,8 +614,9 @@ console.log("历史里带图的对话：");
 
     ok("图片卡片渲染出来了", !!$(".img-card"), "没有 .img-card");
     const btns = $$(".img-card .img-actions button").map((b) => (b.textContent || "").trim());
-    ok("图片底下有两个按钮", btns.length === 2, JSON.stringify(btns));
+    ok("图片底下有三个按钮", btns.length === 3, JSON.stringify(btns));
     ok("一个是「复制图片」", btns.includes("复制图片"), JSON.stringify(btns));
+    ok("一个是「插入笔记」", btns.includes("插入笔记"), JSON.stringify(btns));
     ok("一个是「保存到电脑」", btns.includes("保存到电脑"), JSON.stringify(btns));
     ok("卡片上显示了尺寸", ($(".img-card")?.textContent || "").includes("2048 × 1152"), $(".img-card")?.textContent);
     ok("卡片上显示了提示词", ($(".img-card")?.textContent || "").includes("一只橘猫"));
@@ -663,20 +663,20 @@ console.log("生图 / 对话 来回切：");
     const { panel, $, $$, byText, click } = await mountFresh(props);
 
     ok("开始是对话模式", !$(".img-banner"));
-    click(byText(".pill", "生图"));
+    click(byText(".ctrl-bar .mode-tab", "生图"));
     await tick();
     ok("切到了生图模式", !!$(".img-banner"));
     ok("模型换成了画图模型", ($(".model-btn")?.textContent || "").includes("gpt-image-1"), $(".model-btn")?.textContent);
 
-    click(byText(".ctrl-bar.img .pill", "对话"));
+    click(byText(".ctrl-bar.img .mode-tab", "对话"));
     await tick();
     ok("切回了对话模式", !$(".img-banner"));
     ok("模型换回了聊天模型", ($(".model-btn")?.textContent || "").includes("glm-5.3"), $(".model-btn")?.textContent);
-    ok("提示词条回来了", !!$(".tpl-bar"));
+    ok("紧凑模板按钮回来了", !!byText(".tpl-btn", "模板"));
     ok("生图控制条没了", !$(".ctrl-bar.img"));
 
     // 再切一次，确保不是一次性的
-    click(byText(".pill", "生图"));
+    click(byText(".ctrl-bar .mode-tab", "生图"));
     await tick();
     ok("再切到生图也没问题", !!$(".img-banner"));
     panel.$destroy();
@@ -699,7 +699,7 @@ console.log("没有画图模型时点「生图」：");
         activeApiId: "a1",
     }).props;
     const { panel, $, byText, click } = await mountFresh(props);
-    click(byText(".pill", "生图"));
+    click(byText(".ctrl-bar .mode-tab", "生图"));
     await tick();
     ok("没有画图模型时不硬切", !$(".img-banner"));
     ok("给了明确提示", /画图模型/.test($(".status")?.textContent || ""), $(".status")?.textContent);
@@ -718,7 +718,7 @@ console.log("生成中按钮状态：");
     };
 
     const { panel, $, $$, byText, click, type } = await mountFresh(makeProps().props);
-    click(byText(".pill", "生图"));
+    click(byText(".ctrl-bar .mode-tab", "生图"));
     await tick();
     type($("#compose-input"), "一只猫");
     click(byText(".compose button", "生成"));
@@ -726,9 +726,9 @@ console.log("生成中按钮状态：");
 
     ok("出现「停止」按钮", !!byText(".compose button", "停止"));
     ok("输入框被禁用", $("#compose-input")?.hasAttribute("disabled"), $("#compose-input")?.outerHTML?.slice(0, 120));
-    const uploadBtn = byText(".ctrl-bar.img .pill", "上传");
+    const uploadBtn = byText(".composer-shell.img .pill", "上传");
     ok("上传按钮被禁用", uploadBtn?.hasAttribute("disabled"), uploadBtn?.outerHTML);
-    const sizeBtn = $$(".ctrl-bar.img .pill").find((b) => (b.textContent || "").includes("2K"));
+    const sizeBtn = $$(".composer-shell.img .pill").find((b) => (b.textContent || "").includes("2K"));
     ok("大小按钮被禁用", sizeBtn?.hasAttribute("disabled"));
     ok("控制条显示正在画图", /画图/.test($(".msgs")?.textContent || "") || /画图/.test($(".typing")?.textContent || ""), $(".typing")?.textContent);
 
@@ -790,10 +790,10 @@ console.log("手机端（没有 require）：");
 {
     delete window.require;
     const { panel, $, byText, click } = await mountFresh(makeProps().props);
-    click(byText(".pill", "生图"));
+    click(byText(".ctrl-bar .mode-tab", "生图"));
     await tick();
     ok("手机端也能进生图模式", !!$(".img-banner"));
-    ok("手机端四个按钮都在", !!(byText(".ctrl-bar.img .pill", "上传") && byText(".ctrl-bar.img .pill", "优化")));
+    ok("手机端四个按钮都在", !!(byText(".composer-shell.img .pill", "上传") && byText(".composer-shell.img .pill", "优化")));
     ok("手机端发送按钮是「生成」", !!byText(".compose button", "生成"));
     panel.$destroy();
 }

@@ -35,14 +35,14 @@ export interface Settings {
     imageModels: string[];
 }
 
-/** 第一次装插件时的默认配置（和以前一样，指向本机中转站） */
+/** 第一次装插件时的默认配置（不预置私人局域网地址） */
 function defaultApis(): ApiConfig[] {
     return [
         createApi(
             {
                 name: "默认",
                 protocol: "openai",
-                baseURL: "http://192.168.1.8:17864/v1",
+                baseURL: "",
                 apiKey: "",
                 models: ["glm-5.3"],
                 model: "glm-5.3",
@@ -91,8 +91,17 @@ function scheduleSave(persist: (s: Settings) => void) {
     persistFn = persist;
     clearTimeout(saveTimer);
     saveTimer = globalThis.setTimeout(() => {
+        saveTimer = undefined;
         if (persistFn) persistFn(snapshot());
     }, 400) as unknown as number;
+}
+
+/** 关闭面板或切后台时立刻落盘尚未触发的防抖保存 */
+export function flushSettings() {
+    if (saveTimer === undefined) return;
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    if (persistFn) persistFn(snapshot());
 }
 
 export function initSettings(loaded: Partial<Settings> | null | undefined): Settings {

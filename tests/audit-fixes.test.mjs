@@ -443,8 +443,10 @@ console.log("7. 设置页：手动标为画图后不被误记进 lastChatModel�
     click($(".drawer .collapsed"));
     await tick();
 
-    // 给 custom-draw 点「标为画图」
+    // 先打开 custom-draw 的「⋯」操作菜单，再点「标为画图」
     const chipDraw = $$(".drawer .model-chip").find((c) => (c.textContent || "").includes("custom-draw"));
+    click(chipDraw.querySelector(".chip-more"));
+    await tick();
     click(chipDraw.querySelector(".chip-mark"));
     await tick();
 
@@ -602,7 +604,7 @@ console.log("11. MCP 编辑带空格参数不劈碎 + 空表单不弹原生 aler
     const { panel, $, $$, byText, click, type } = await mountFresh(props);
     click($(".mcp-bar"));
     await tick();
-    click(byText(".drawer .mini", "改"));
+    click(byText(".drawer .mini", "编辑"));
     await tick();
     click(byText(".drawer button.primary", "保存"));
     await tick();
@@ -631,7 +633,7 @@ console.log("12. 模板管理空名称用内联提示，不弹原生 alert：");
     const { panel, $, byText, click, type } = await mountFresh(props);
     click(byText(".icon-btn", "管理"));
     await tick();
-    click(byText(".drawer .mini", "改"));
+    click(byText(".drawer .mini", "编辑"));
     await tick();
     type($(".drawer input"), "   ");
     click(byText(".drawer button.primary", "保存"));

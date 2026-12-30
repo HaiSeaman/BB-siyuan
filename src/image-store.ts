@@ -25,6 +25,28 @@ function dataRoot(pluginName: string): string {
     return `data/storage/petal/${pluginName}`;
 }
 
+/** 仅允许 images/ 下的单层安全文件名，阻止脏存档或异常输入引发路径穿越 */
+export function safeImageRel(rel: string): string {
+    const clean = String(rel || "").trim();
+    if (!clean || clean.includes("..") || clean.includes("\\")) return "";
+    if (!/^images\/[A-Za-z0-9._-]+$/.test(clean)) return "";
+    return clean;
+}
+
+function isWindowsHost(): boolean {
+    // 优先看实际数据目录盘符：比 UA 字符串可靠（避免容器/测试环境默认 UA 误判）
+    const root = absoluteDataDir();
+    if (/^[A-Za-z]:\\/.test(root)) return true;
+    if (root.startsWith("/")) return false;
+    try {
+        const nav: any = typeof navigator !== "undefined" ? navigator : {};
+        const sig = [nav.userAgentData?.platform, nav.platform, nav.userAgent].join(" ").toLowerCase();
+        if (sig.includes("win")) return true;
+        if (sig.includes("mac") || sig.includes("linux")) return false;
+    } catch {}
+    return false;
+}
+
 /**
  * 把内核返回的 {code,msg} 变成异常。
  * 内核在权限不足、路径非法时也会返回 200 + code:-1，必须看 code。
@@ -48,6 +70,9 @@ export async function saveImage(
 ): Promise<SavedImage> {
     if (!pluginName) throw new Error("插件名没传进来，存不了图片");
     if (!bytes?.length) throw new Error("图片是空的，存不了");
+    if (!fileName || !/^[A-Za-z0-9._-]+$/.test(fileName) || fileName.includes("..")) {
+        throw new Error("保存图片失败：文件名不合法");
+    }
 
     const rel = IMAGE_DIR + "/" + fileName;
     const fd = new FormData();
@@ -75,12 +100,13 @@ export async function saveImage(
 
 /** 读一张图，返回能直接放进 <img src> 的 data URL */
 export async function loadImageDataUrl(pluginName: string, rel: string): Promise<string> {
-    if (!pluginName || !rel) return "";
+    const safe = safeImageRel(rel);
+    if (!pluginName || !safe) return "";
     try {
         const resp = await fetch("/api/file/getFile", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ path: dataRoot(pluginName) + "/" + rel }),
+            body: JSON.stringify({ path: dataRoot(pluginName) + "/" + safe }),
         });
 
         const type = String(resp.headers.get("content-type") || "");
@@ -183,12 +209,13 @@ export function bufferToDataUrl(buf: ArrayBuffer | Uint8Array, mime = "image/png
 
 /** 删一张图。删不掉不算错（可能已经被用户手动清掉了） */
 export async function deleteImage(pluginName: string, rel: string): Promise<boolean> {
-    if (!pluginName || !rel) return false;
+    const safe = safeImageRel(rel);
+    if (!pluginName || !safe) return false;
     try {
         const resp = await fetch("/api/file/removeFile", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ path: dataRoot(pluginName) + "/" + rel }),
+            body: JSON.stringify({ path: dataRoot(pluginName) + "/" + safe }),
         });
         const text = await resp.text();
         const json = JSON.parse(text);
@@ -222,16 +249,15 @@ export function absoluteDataDir(): string {
  */
 export function imagesFolderHint(pluginName: string): string {
     const root = absoluteDataDir();
-    const tail = `storage\\petal\\${pluginName}\\${IMAGE_DIR}`;
+    const isWin = isWindowsHost();
+    const sep = isWin ? "\\" : "/";
+    const tail = ["storage", "petal", pluginName, IMAGE_DIR].join(sep);
     if (!root) {
-        // 拿不到 dataDir 时退回相对说法，至少能让人看懂
-        return `data\\` + tail;
+        return `data${sep}` + tail;
     }
-    // dataDir 在思源 3.8.x 里已经指到 ".../data" 这一层；
-    // 但老版本/少数配置可能只到工作空间根。按最后一段判断，避免多一层或少一层。
     const last = root.split(/[\\/]/).filter(Boolean).pop() || "";
-    if (last.toLowerCase() === "data") return root + "\\" + tail;
-    return root + "\\data\\" + tail;
+    if (last.toLowerCase() === "data") return root + sep + tail;
+    return root + sep + "data" + sep + tail;
 }
 
 /**
@@ -281,15 +307,16 @@ export async function openImagesFolder(pluginName: string): Promise<string> {
     } catch {}
 
     // 3) Windows 原生：explorer.exe 打开目录（不经过 shell，最不容易被拦）
-    try {
-        const cp = req("child_process");
-        if (cp?.spawn) {
-            // 用 spawn 而不是 execSync：不阻塞界面，也不用拼字符串命令
-            const child = cp.spawn("explorer.exe", [dir], { detached: true, stdio: "ignore" });
-            if (child && typeof child.unref === "function") child.unref();
-            return "已用资源管理器打开：" + dir;
-        }
-    } catch {}
+    if (isWindowsHost()) {
+        try {
+            const cp = req("child_process");
+            if (cp?.spawn) {
+                const child = cp.spawn("explorer.exe", [dir], { detached: true, stdio: "ignore" });
+                if (child && typeof child.unref === "function") child.unref();
+                return "已用资源管理器打开：" + dir;
+            }
+        } catch {}
+    }
 
     // 4) 都不行：至少把路径给全，让人能手动粘贴
     return "打不开文件夹。请手动打开这个路径：" + dir;

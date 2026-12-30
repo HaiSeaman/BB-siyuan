@@ -2,9 +2,11 @@
 
 > This project does **no GUI click testing** (no windows, no browser, no desktop app). Button clicks are still verified — see section 3.
 
-Current version: **1.4.0** ｜ [中文版](TESTING.md)
+Current version: **1.5.0** ｜ [中文版](TESTING.md)
 
-**Current size: 50 test files / 1496 assertions, all passing.**
+**Current size: 51 test files / 1524 assertions, all passing.**
+
+> Added in v1.5.0: `panel-realpath.test.mjs` now uses `os.tmpdir()` instead of a hardcoded `Z:\siyuan\conf\conf.json`; new `hardening-and-bridge.test.mjs` (29 assertions) covers path traversal blocking, multipart escaping, collision-proof suffixes, `flushSettings`, Vision & protocol fixes, malformed tool-arg rejection (`argsError`), and `siyuan-bridge.ts`.
 
 ---
 

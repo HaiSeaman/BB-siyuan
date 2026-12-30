@@ -12,6 +12,7 @@
  */
 import type { Settings } from "./settings";
 import { createApi, normalizeApis } from "./apis";
+import { SIZES, RATIOS } from "./image";
 
 const THINKING = ["off", "minimal", "low", "medium", "high", "max"];
 const PROTOCOLS = ["openai", "anthropic", "gemini"];
@@ -91,9 +92,9 @@ export function migrateSettings(raw: any): Partial<Settings> | null {
         out.imageModels = [];
     }
 
-    // 生图参数：只认这三档 / 这几种比例，野值退回默认
-    if (!["1K", "2K", "4K", "4K+"].includes(out.imageSize)) out.imageSize = "2K";
-    if (!["1:1", "4:3", "3:4", "16:9", "9:16", "3:2", "2:3", "5:4", "4:5", "21:9"].includes(out.imageRatio)) {
+    // 生图参数：复用 image.ts 的唯一枚举来源
+    if (!(SIZES as readonly string[]).includes(out.imageSize)) out.imageSize = "2K";
+    if (!(RATIOS as readonly string[]).includes(out.imageRatio)) {
         out.imageRatio = "16:9";
     }
 

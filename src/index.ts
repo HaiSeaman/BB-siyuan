@@ -1,10 +1,11 @@
 import { Plugin } from "siyuan";
-import { initSettings, snapshot, type Settings } from "./settings";
+import { initSettings, snapshot, flushSettings, type Settings } from "./settings";
 import { migrateSettings } from "./migrate";
 import { normalizeTemplates, type PromptTemplate } from "./templates";
 import { normalizeMcpServers, type McpServer } from "./mcp-manager";
 import { normalizeSessions, type Session } from "./sessions";
 import { setPluginName } from "./net";
+import { selectedNoteText } from "./siyuan-bridge";
 import ChatPanel from "./ui/ChatPanel.svelte";
 
 const STORAGE_SETTINGS = "settings.json";
@@ -34,15 +35,25 @@ export default class AIChatPlugin extends Plugin {
         const mcpServers = normalizeMcpServers(rawMcp);
         const sessions = normalizeSessions(rawSessions);
 
-        const persistSettings = (s: Settings) => this.saveData(STORAGE_SETTINGS, s).catch(() => {});
+        const persistSettings = (s: Settings) =>
+            this.saveData(STORAGE_SETTINGS, s).catch((err) => {
+                this.showTip("保存设置失败：" + (err?.message || err));
+            });
         const persistTemplates = (list: PromptTemplate[]) => {
             // 同步一份给右键菜单用，否则菜单永远是启动时那份
             this.templates = list;
-            return this.saveData(STORAGE_TEMPLATES, list).catch(() => {});
+            return this.saveData(STORAGE_TEMPLATES, list).catch((err) => {
+                this.showTip("保存模板失败：" + (err?.message || err));
+            });
         };
-        const persistMcp = (list: McpServer[]) => this.saveData(STORAGE_MCP, list).catch(() => {});
+        const persistMcp = (list: McpServer[]) =>
+            this.saveData(STORAGE_MCP, list).catch((err) => {
+                this.showTip("保存 MCP 配置失败：" + (err?.message || err));
+            });
         const persistSessions = (list: Session[]) =>
-            this.saveData(STORAGE_SESSIONS, list).catch(() => {});
+            this.saveData(STORAGE_SESSIONS, list).catch((err) => {
+                this.showTip("保存历史对话失败：" + (err?.message || err));
+            });
 
         this.addDock({
             config: {
@@ -109,28 +120,38 @@ export default class AIChatPlugin extends Plugin {
         });
     }
 
-    /** 往右键菜单里加「打开面板」和每个模板一条 */
+    /** 往右键菜单里加二级「AI 生成」菜单，顺手把当前选中文字带进面板 */
     private addTemplateMenuItems(menu: any) {
         if (!menu?.addItem) return;
+        const picked = selectedNoteText();
 
-        menu.addItem({
-            icon: "iconSparkles",
-            label: "AI 生成（打开面板）",
-            click: () => {
-                this.openDock();
-            },
-        });
-
-        for (const t of this.templates) {
-            menu.addItem({
+        const submenu: any[] = [
+            {
                 icon: "iconSparkles",
-                label: "  用模板：" + t.name,
+                label: picked ? "发送选中文字到 AI 面板" : "打开 AI 生成面板",
                 click: () => {
                     this.openDock();
-                    this.panel?.runTemplate(t.id);
+                    if (picked) setTimeout(() => this.panel?.attachContext(picked, "选中文字"), 60);
+                },
+            },
+        ];
+
+        for (const t of this.templates) {
+            submenu.push({
+                icon: "iconSparkles",
+                label: "用模板：" + t.name,
+                click: () => {
+                    this.openDock();
+                    setTimeout(() => this.panel?.runTemplate(t.id, picked), 60);
                 },
             });
         }
+
+        menu.addItem({
+            icon: "iconSparkles",
+            label: "AI 生成",
+            submenu,
+        });
     }
 
     /**
@@ -276,6 +297,7 @@ export default class AIChatPlugin extends Plugin {
     }
 
     onunload() {
+        flushSettings();
         this.panel?.$destroy();
         this.panel = null;
     }
