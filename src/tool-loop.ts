@@ -10,6 +10,8 @@
  *   3. 上层 UI 抛错：不能把循环卡死
  */
 
+import { mergeUsage, type TokenUsage } from "./usage";
+
 export interface ToolSpec {
     type: "function";
     function: { name: string; description: string; parameters: any };
@@ -26,6 +28,7 @@ export interface ModelToolCall {
 export interface ModelReply {
     content: string;
     toolCalls?: ModelToolCall[];
+    usage?: TokenUsage;
 }
 
 export type ChatFn = (
@@ -54,6 +57,7 @@ export interface ToolLoopResult {
     stopReason: "done" | "max-rounds" | "aborted";
     toolCallCount: number;
     toolErrors: string[];
+    usage?: TokenUsage;
 }
 
 export async function runToolLoop(opts: ToolLoopOptions): Promise<ToolLoopResult> {
@@ -62,9 +66,12 @@ export async function runToolLoop(opts: ToolLoopOptions): Promise<ToolLoopResult
     let text = "";
     let toolCallCount = 0;
     const toolErrors: string[] = [];
+    let totalUsage: TokenUsage | undefined = undefined;
 
     for (let round = 0; round < maxRounds; round++) {
-        if (opts.signal?.aborted) return { text, stopReason: "aborted", toolCallCount, toolErrors };
+        if (opts.signal?.aborted) {
+            return { text, stopReason: "aborted", toolCallCount, toolErrors, usage: totalUsage };
+        }
 
         const reply = await opts.chat(messages, opts.tools || [], {
             onDelta: (d) => {
@@ -75,10 +82,11 @@ export async function runToolLoop(opts: ToolLoopOptions): Promise<ToolLoopResult
         });
 
         text += reply.content || "";
+        totalUsage = mergeUsage(totalUsage, reply.usage);
 
         const calls = reply.toolCalls || [];
         if (calls.length === 0) {
-            return { text, stopReason: "done", toolCallCount, toolErrors };
+            return { text, stopReason: "done", toolCallCount, toolErrors, usage: totalUsage };
         }
 
         // 把这一轮助手的话和工具调用记进上下文
@@ -93,7 +101,9 @@ export async function runToolLoop(opts: ToolLoopOptions): Promise<ToolLoopResult
         });
 
         for (const call of calls) {
-            if (opts.signal?.aborted) return { text, stopReason: "aborted", toolCallCount, toolErrors };
+            if (opts.signal?.aborted) {
+                return { text, stopReason: "aborted", toolCallCount, toolErrors, usage: totalUsage };
+            }
 
             toolCallCount++;
             let resultText = "";
@@ -121,5 +131,5 @@ export async function runToolLoop(opts: ToolLoopOptions): Promise<ToolLoopResult
         }
     }
 
-    return { text, stopReason: "max-rounds", toolCallCount, toolErrors };
+    return { text, stopReason: "max-rounds", toolCallCount, toolErrors, usage: totalUsage };
 }

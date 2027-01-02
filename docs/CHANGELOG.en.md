@@ -2,7 +2,32 @@
 
 Written in terms of what the user can feel, not code detail (that lives in `ARCHITECTURE.en.md`).
 
-Current version: **1.5.0** ｜ [中文版](CHANGELOG.md)
+Current version: **1.6.0** ｜ [中文版](CHANGELOG.md)
+
+---
+
+## v1.6.0
+
+**Theme: end-to-end token usage tracking (per-message badge + independent Day/Week/Month/Year & model breakdown drawer), About page with update checking, and official MIT licensing.**
+
+### New: Token Usage Badge & Stats Drawer
+
+- **Three metrics per reply**: Text replies show `入 X · 出 Y · 总 Z` right-aligned beside the action buttons; image replies show it under the card. Tabular numerals wrap cleanly on narrow viewports with hover tooltips detailing exact vs. estimated counts, cache read/write, and reasoning tokens.
+- **Independent ledger (`usage.json`)**: Aggregates totals by local date and `API name · model` with no chat content stored — unaffected by the 30-session cap or deleting/clearing history.
+- **Usage Stats drawer**: Added a bar-chart icon button between **Templates** and **Settings**. Features an all-time hero card, **Day (14d) / Week (8w) / Month (12m) / Year (all years)** tables with a permanent **All-time total** row, a **Model Breakdown** section (current window / all time), and inline clear confirmation.
+- **Full coverage & fallback**: Tracks chat, multi-round MCP tool loops, image generation, and image prompt optimization. Missing provider usage falls back to local estimates prefixed with `~` (image generation estimates prompt input only with output `0`).
+
+### New: About Drawer & MIT License
+
+- **Top-bar `ⓘ` icon**: Placed immediately right of **Settings**, showing plugin overview, author **HaiSeaman**, **MIT License** notice, and repository URL `https://github.com/HaiSeaman/BB-siyuan`.
+- **In-app update checker**: Queries GitHub Releases API via `fetchOnce`, reporting results strictly in an inline alert card (new version / up to date / no release yet / rate-limit or network errors). The **Update** button appears only when a newer release exists. Fixed footer order: `Project URL` → `Check for updates` → `Update` → right-aligned `Confirm`.
+- **Metadata & license**: Added root `LICENSE` (MIT), updated `plugin.json` (`author` and `url`), and documented that plugin data under `data/storage/petal/` syncs with SiYuan's encrypted S3 / WebDAV sync.
+
+### Fixed: Usage Parsing, Race Guards & Type Safety
+
+- **Three-protocol usage parsing**: OpenAI sends `stream_options: { include_usage: true }` with one automatic retry when rejected before output arrives, and updates fields individually for split chunks; Anthropic overwrites fields from `message_start` / `message_delta` (including cache tokens) to avoid double counting; Gemini handles both inclusive and exclusive `thoughtsTokenCount` formats.
+- **Isolation & guards**: Dedicated `.icon-btn.stats` / `.icon-btn.about` classes avoid breaking `.gear` selectors; locked message references prevent late usage writes from bleeding into new chats; calendar-date validation in `recordUsage`; fixed `activeHandle` TS narrowing in `ChatPanel.svelte`; `alive` guard and auto-scroll in `About.svelte`.
+- **Tests**: Added `usage.test.mjs`, `panel-usage.test.mjs`, `about.test.mjs`, and `panel-about.test.mjs` (**`55` test files / `1613` assertions passing**, `svelte-check` **0 errors, 0 warnings**).
 
 ---
 

@@ -4,9 +4,9 @@ An AI assistant panel for [SiYuan](https://b3log.org/siyuan/). Chat with externa
 
 > **Writes only when you ask.** The plugin never silently edits your notes. Content is written only when you click **Insert into note** / **Save as new note**, or approve an MCP write tool in the inline confirmation bar. Generated originals are kept in the plugin's `images/` folder.
 
-[中文说明](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.en.md) · [Testing](docs/TESTING.en.md) · [Changelog](docs/CHANGELOG.en.md) · [v1.5.0 release notes](docs/RELEASE-v1.5.0.en.md)
+[中文说明](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.en.md) · [Testing](docs/TESTING.en.md) · [Changelog](docs/CHANGELOG.en.md) · [v1.6.0 release notes](docs/RELEASE-v1.6.0.en.md)
 
-Current version: **1.5.0**
+Current version: **1.6.0**
 
 ---
 
@@ -37,6 +37,8 @@ Features · Install · Quick start · Multiple APIs & multi-select models · Cha
 | **History** | Keeps the last 30 conversations; reopen, delete, or clear all. |
 | **Works on mobile** | Android/iOS SiYuan. Requests go through the SiYuan kernel, so no CORS problems. |
 | **Human-readable errors** | API and model errors are translated into plain advice. |
+| **Token usage stats** | Every reply (chat & image) displays `in / out / total` tokens in the bottom-right corner (`~` when estimated). A top-bar stats drawer aggregates **Day / Week / Month / Year** tables, an **all-time total**, and a **model breakdown** in an independent `usage.json` ledger. |
+| **About & update check** | An `ⓘ` icon beside Settings opens the About drawer with plugin details, **HaiSeaman** attribution, **MIT License** notice, and GitHub release checking. |
 
 ---
 
@@ -44,7 +46,7 @@ Features · Install · Quick start · Multiple APIs & multi-select models · Cha
 
 ### From the release zip
 
-1. Download `siyuan-plugin-ai-chat-v1.5.0.zip`.
+1. Download `siyuan-plugin-ai-chat-v1.6.0.zip`.
 2. In SiYuan: **Settings → Bazaar → Downloaded → Plugins → Install from package**, pick the zip.
 3. Enable "AI Chat" and restart SiYuan.
 
@@ -448,7 +450,7 @@ Unrecognised errors keep the original text so you can search it.
 
 ```powershell
 npm install
-npm test                 # 1496 assertions across 50 files
+npm test                 # 1613 assertions across 55 files
 npm run build            # build into dist/
 npm run pack             # build + create the installable zip
 npm run install-plugin   # build + copy into your SiYuan workspace
@@ -475,15 +477,18 @@ src/
 ├── image-store.ts        Save/load/delete images, open folder, magic-byte sniffing
 ├── inline-image.ts       Extract markdown images from reply text
 ├── optimize.ts           System prompt and cleanup for prompt polishing
-├── sessions.ts           History storage (images by path only)
+├── sessions.ts           History storage (images by path only, keeps per-message usage)
 ├── template.ts           {{variable}} substitution
 ├── templates.ts          Template CRUD + built-ins
 ├── turnplan.ts           Template + input + history → request messages
 ├── tokens.ts             Rough token estimate and length check
+├── usage.ts              Independent token ledger (Day/Week/Month/Year + model breakdown + fallbacks)
+├── about.ts              About metadata, SemVer comparison, and GitHub release checker
+├── siyuan-bridge.ts      SiYuan bridge (quote, insert cursor/end, create doc, assets upload)
 ├── errors.ts             Errors translated into plain language
 ├── mcp-*.ts              MCP transports
-├── tool-loop.ts          Tool-call loop with a round cap
-└── ui/*.svelte           Panel, settings, template manager, MCP settings
+├── tool-loop.ts          Tool-call loop with round cap and usage accumulation
+└── ui/*.svelte           Panel, settings, template manager, MCP settings, usage stats, about page
 ```
 
 Every `src/*.ts` except `net.ts` and `index.ts` is pure logic: no DOM, no network. That is why they can be tested directly in Node.
@@ -494,8 +499,8 @@ Every `src/*.ts` except `net.ts` and `index.ts` is pure logic: no DOM, no networ
 
 - **No telemetry.** Nothing leaves your machine except requests to the endpoint you configured.
 - **Keys stay local**, in plain text in the plugin data folder.
-- **Never writes to your notes.** The plugin does not call SiYuan's block-writing APIs.
-- **Image generation only writes into the plugin's own data folder.**
+- **Writes only when you ask.** Notes are modified only when you click Insert / Save as new note or approve an MCP write tool inline.
+- **Syncs with SiYuan.** All settings, history, images, and `usage.json` live under `data/storage/petal/siyuan-plugin-ai-chat/` and sync by default with SiYuan's encrypted S3 / WebDAV sync (unless ignored in `.siyuan/syncignore`). Back up that folder before uninstalling the plugin.
 - **Local MCP never goes through a shell.**
 
 ---
@@ -506,7 +511,7 @@ Every `src/*.ts` except `net.ts` and `index.ts` is pure logic: no DOM, no networ
 - **No streaming on mobile.** The kernel forward returns the whole answer at once.
 - **Image generation is OpenAI-compatible only.**
 - **One image per request.**
-- **Token counts are estimates**, roughly two characters per token. A warning, not an exact meter.
+- **Missing provider usage uses estimates** (real tokens are captured when returned; otherwise prefixed with `~`; image calls without usage estimate prompt input only).
 - **No template import/export.**
 - **No OAuth for MCP servers**; static headers only.
 - **No conversation search** — just the last 30.
@@ -516,6 +521,8 @@ Every `src/*.ts` except `net.ts` and `index.ts` is pure logic: no DOM, no networ
 
 ## Notes
 
-Built for personal use. Thanks to the SiYuan team for a plugin API that is genuinely pleasant to work with.
+Built for personal use and open-source sharing by **HaiSeaman**. Thanks to the SiYuan team for a plugin API that is genuinely pleasant to work with.
 
-License: unpublished — a personal project.
+Repository: https://github.com/HaiSeaman/BB-siyuan
+
+License: [MIT License](LICENSE) — Copyright (c) 2027 HaiSeaman.

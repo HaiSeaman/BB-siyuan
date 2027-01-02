@@ -9,6 +9,8 @@
  * 面板打开速度会越来越慢，最后连历史都读不出来。
  */
 
+import { normalizeUsage, sameUsage, type TokenUsage } from "./usage";
+
 export interface SessionMessage {
     role: "user" | "assistant";
     content: string;
@@ -17,6 +19,8 @@ export interface SessionMessage {
     images?: SessionImage[];
     /** 我发消息时带的参考图文件名（只用于回显"当时传过图"） */
     refName?: string;
+    /** 这条助手回复消耗的 token 用量 */
+    usage?: TokenUsage;
 }
 
 /** 一张已保存的图片的元数据 */
@@ -118,6 +122,8 @@ function cleanMessages(raw: unknown): SessionMessage[] {
         const msg: SessionMessage = { role, content, reasoning };
         if (images.length) msg.images = images;
         if (typeof o.refName === "string" && o.refName) msg.refName = o.refName;
+        const usage = normalizeUsage(o.usage);
+        if (usage) msg.usage = usage;
         out.push(msg);
     }
     return out;
@@ -172,6 +178,7 @@ export function sameMessages(a: SessionMessage[], b: SessionMessage[]): boolean 
         if (a[i].content !== b[i].content) return false;
         if (a[i].reasoning !== b[i].reasoning) return false;
         if ((a[i].refName || "") !== (b[i].refName || "")) return false;
+        if (!sameUsage(a[i].usage, b[i].usage)) return false;
         const ai = a[i].images || [];
         const bi = b[i].images || [];
         if (ai.length !== bi.length) return false;

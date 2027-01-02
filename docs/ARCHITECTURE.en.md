@@ -2,9 +2,9 @@
 
 > For anyone changing this plugin (including future me). After reading you will know: what the data looks like, how requests leave the machine, how image generation lands on disk, and which spots are traps.
 
-Current version: **1.5.0** ｜ [中文版](ARCHITECTURE.md)
+Current version: **1.6.0** ｜ [中文版](ARCHITECTURE.md)
 
-**Related:** [Features (English)](../README.md) ｜ [功能说明（中文）](../README.zh-CN.md) ｜ [Testing](TESTING.en.md) ｜ [Changelog](CHANGELOG.en.md) ｜ [Release notes](RELEASE-v1.5.0.en.md)
+**Related:** [Features (English)](../README.md) ｜ [功能说明（中文）](../README.zh-CN.md) ｜ [Testing](TESTING.en.md) ｜ [Changelog](CHANGELOG.en.md) ｜ [Release notes](RELEASE-v1.6.0.en.md)
 
 ---
 
@@ -25,7 +25,7 @@ SiYuan
 - All networking lives in `src/net.ts`. The UI only calls `streamChat` / `fetchOnce` / `fetchBinary`.
 - `src/ui/*.svelte` handles display and interaction only; decisions live in `.ts`.
 
-### Module map (v1.5.0)
+### Module map (v1.6.0)
 
 | File | Responsibility | Pure |
 |---|---|---|
@@ -44,7 +44,15 @@ SiYuan
 | `migrate.ts` | Legacy config migration (reuses `image.ts` enums) | Yes |
 | `template.ts` / `templates.ts` / `turnplan.ts` | Templates and request assembly | Yes |
 | `tokens.ts` / `errors.ts` | CJK/ASCII token estimate, error translation | Yes |
-| `mcp-*.ts` / `tool-loop.ts` | MCP transports, `isWriteLike` guard, and tool loop | Mostly |
+| `usage.ts` | **Token ledger**: `usage.json` sanitizing, fallback estimates, merge, local Day/Week/Month/Year & model reports | Yes |
+| `about.ts` | **About & updater**: single-source version from `plugin.json`, SemVer compare, URL guard, GitHub release check | Yes (injectable `fetcher`) |
+| `mcp-*.ts` / `tool-loop.ts` | MCP transports, `isWriteLike` guard, and tool loop (accumulates per-round `usage`) | Mostly |
+
+> **v1.6.0 architecture & storage notes:**
+> - All persisted data sits inside SiYuan's official private directory `data/storage/petal/siyuan-plugin-ai-chat/` (`settings.json`, `templates.json`, `mcp.json`, `sessions.json`, `usage.json`, and `images/`). It syncs by default with SiYuan's encrypted S3 / WebDAV sync unless excluded in `data/.siyuan/syncignore`.
+> - `src/providers.ts` parses real usage across all three protocols (OpenAI `stream_options.include_usage` with single automatic retry on unsupported-param errors and per-field updates for split chunks; Anthropic overwrite semantics including cache tokens; Gemini inclusive/exclusive `thoughtsTokenCount` handling). `src/image.ts` parses optional image `usage`.
+> - `src/ui/UsageStats.svelte` and `src/ui/About.svelte` reuse `--ai-*` tokens with zero extra chart or UI dependencies.
+> - Top-bar stats and about buttons use distinct `.icon-btn.stats` and `.icon-btn.about` classes to keep `.icon-btn.gear` dedicated to Settings.
 
 > **v1.5.0 UI & security notes:**
 > - `src/ui/ChatPanel.svelte` uses scoped `--ai-*` tokens, Scheme A mode-split controls, a unified composer shell, and full-height drawers (preserving `.picker-layer` `top: 40px; pointer-events: none`).
@@ -465,3 +473,7 @@ npm run pack    → siyuan-plugin-ai-chat-v<version>.zip (plugin.json at the zip
 14. **`imagesFolderHint` (absolute) and `dataRoot` (relative) must not be mixed.**
 15. **The `generating` guard in the image `finally`** — without it, stop-then-generate allows two concurrent rounds.
 16. **Inline-image filenames need an index** — a fixed `1` overwrites siblings in the same message.
+17. **Token stats must live in `usage.json`** — never derive long-term stats solely from `sessions.json` (30-session cap and clear-history wipe).
+18. **Do not reuse `.gear` for new top-bar icon buttons** — keep `.icon-btn.gear` exclusive to Settings; use `.stats` and `.about`.
+19. **Lock the target message object reference before async requests** — prevents late usage updates from bleeding into a new chat after Stop + New Chat.
+20. **Single version source & URL guard** — `about.ts` reads version from `plugin.json` and gates external links through `safeHttpUrl()`.

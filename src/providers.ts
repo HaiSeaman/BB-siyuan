@@ -1,5 +1,6 @@
 import type { ChatMessage } from "./net";
 import { effortFor, anthropicEffort, anthropicBudget, type ThinkingLevel } from "./thinking";
+import type { TokenUsage } from "./usage";
 
 export type Protocol = "openai" | "anthropic" | "gemini";
 
@@ -52,12 +53,18 @@ export function headersFor(protocol: Protocol, cfg: Pick<ChatConfig, "apiKey">):
     return h;
 }
 
+export interface BodyOptions {
+    /** 遇到不认识 stream_options 的老旧中转站报错 400 时，重试时置为 true */
+    omitStreamOptions?: boolean;
+}
+
 export function bodyFor(
     protocol: Protocol,
     cfg: ChatConfig,
     messages: ChatMessage[],
     system = "",
-    tools: ToolSpec[] = []
+    tools: ToolSpec[] = [],
+    opts: BodyOptions = {}
 ): Record<string, any> {
     // 模板作为系统提示：拼在最前面，三种协议各自的构造逻辑会把它放到正确位置
     const withSystem: ChatMessage[] = system.trim()
@@ -66,7 +73,7 @@ export function bodyFor(
 
     if (protocol === "anthropic") return anthropicBody(cfg, withSystem, tools);
     if (protocol === "gemini") return geminiBody(cfg, withSystem, tools);
-    return openaiBody(cfg, withSystem, tools);
+    return openaiBody(cfg, withSystem, tools, opts);
 }
 
 /** 工具的通用形状（OpenAI 那套，Anthropic 只是少个 type 字段） */
@@ -97,13 +104,21 @@ function toOpenAiMessages(messages: ChatMessage[]): any[] {
     });
 }
 
-function openaiBody(cfg: ChatConfig, messages: ChatMessage[], tools: ToolSpec[]): Record<string, any> {
+function openaiBody(
+    cfg: ChatConfig,
+    messages: ChatMessage[],
+    tools: ToolSpec[],
+    opts: BodyOptions = {}
+): Record<string, any> {
     const useCompletionTokens = isOpenAiReasoningTokenModel(cfg.model);
     const body: Record<string, any> = {
         model: cfg.model,
         messages: toOpenAiMessages(messages),
         stream: true,
     };
+    if (!opts.omitStreamOptions) {
+        body.stream_options = { include_usage: true };
+    }
     if (useCompletionTokens) {
         body.max_completion_tokens = cfg.maxTokens;
     } else {
@@ -390,6 +405,18 @@ export class ProviderParser {
     /** 记哪些槽位已经有完整 input，等 delta 来了要覆盖 */
     private anthropicHadFullInput = new Set<number>();
     private geminiSeq = 0;
+    /** 当前流拿到的最新真实 token 用量（按覆盖语义更新，防流式分片重复累加） */
+    private usageState: {
+        input: number;
+        output: number;
+        total: number;
+        cacheRead: number;
+        cacheWrite: number;
+        reasoning: number;
+        seen: boolean;
+    } = { input: 0, output: 0, total: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, seen: false };
+    /** Anthropic 的未缓存输入单独存，和缓存读写相加才是总输入 */
+    private anthropicRawInput = 0;
 
     constructor(
         private protocol: Protocol,
@@ -403,6 +430,20 @@ export class ProviderParser {
 
     end() {
         for (const payload of this.line.flush()) this.handle(payload);
+    }
+
+    /** 流结束后取接口回报的真实 token 用量；没收到就返回 undefined */
+    usage(): TokenUsage | undefined {
+        if (!this.usageState.seen) return undefined;
+        const input = Math.max(0, Math.round(this.usageState.input));
+        const output = Math.max(0, Math.round(this.usageState.output));
+        const total = Math.max(0, Math.round(this.usageState.total)) || input + output;
+        if (input === 0 && output === 0 && total === 0) return undefined;
+        const out: TokenUsage = { input, output, total };
+        if (this.usageState.cacheRead > 0) out.cacheRead = Math.round(this.usageState.cacheRead);
+        if (this.usageState.cacheWrite > 0) out.cacheWrite = Math.round(this.usageState.cacheWrite);
+        if (this.usageState.reasoning > 0) out.reasoning = Math.round(this.usageState.reasoning);
+        return out;
     }
 
     /** 流结束后取工具调用；参数 JSON 损坏时带 argsError 标记，交回上层让模型重试而不是静默执行空参数 */
@@ -432,6 +473,26 @@ export class ProviderParser {
         const json = parseJson(payload);
         if (!json) return;
         if (json.error) throw new Error(errorText(json.error));
+        // 先读 usage：OpenAI 流式末尾块往往 choices 为空，没有 delta
+        if (json.usage && typeof json.usage === "object") {
+            const u = json.usage;
+            // 按字段覆盖而非整块清零：兼容把 prompt_tokens 与 completion_tokens 拆到不同分片的中转站
+            const hasIn = u.prompt_tokens !== undefined || u.input_tokens !== undefined;
+            const hasOut = u.completion_tokens !== undefined || u.output_tokens !== undefined;
+            if (hasIn) this.usageState.input = numOf(u.prompt_tokens ?? u.input_tokens);
+            if (hasOut) this.usageState.output = numOf(u.completion_tokens ?? u.output_tokens);
+            const rawTotal = u.total_tokens !== undefined ? numOf(u.total_tokens) : 0;
+            this.usageState.total = rawTotal > 0 ? rawTotal : this.usageState.input + this.usageState.output;
+            if (u.prompt_tokens_details?.cached_tokens !== undefined || u.cache_read_input_tokens !== undefined) {
+                this.usageState.cacheRead = numOf(
+                    u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens
+                );
+            }
+            if (u.completion_tokens_details?.reasoning_tokens !== undefined) {
+                this.usageState.reasoning = numOf(u.completion_tokens_details.reasoning_tokens);
+            }
+            this.usageState.seen = true;
+        }
         const delta = json.choices?.[0]?.delta;
         if (!delta) return;
 
@@ -471,6 +532,34 @@ export class ProviderParser {
         const json = parseJson(payload);
         if (!json) return;
         if (json.type === "error") throw new Error(errorText(json.error));
+
+        // Anthropic 的 usage 是累计值：message_start 给初始输入，message_delta 给最终累计输出，按字段覆盖而非累加
+        const applyAnthropicUsage = (u: any) => {
+            if (!u || typeof u !== "object") return;
+            if (typeof u.input_tokens === "number") this.anthropicRawInput = Math.max(0, u.input_tokens);
+            if (typeof u.cache_read_input_tokens === "number") {
+                this.usageState.cacheRead = Math.max(0, u.cache_read_input_tokens);
+            }
+            if (typeof u.cache_creation_input_tokens === "number") {
+                this.usageState.cacheWrite = Math.max(0, u.cache_creation_input_tokens);
+            }
+            if (typeof u.output_tokens === "number") {
+                this.usageState.output = Math.max(0, u.output_tokens);
+            }
+            this.usageState.input =
+                this.anthropicRawInput + this.usageState.cacheRead + this.usageState.cacheWrite;
+            this.usageState.total = this.usageState.input + this.usageState.output;
+            this.usageState.seen = true;
+        };
+
+        if (json.type === "message_start") {
+            applyAnthropicUsage(json.message?.usage);
+            return;
+        }
+        if (json.type === "message_delta") {
+            applyAnthropicUsage(json.usage);
+            return;
+        }
 
         if (json.type === "content_block_start") {
             const block = json.content_block || {};
@@ -516,6 +605,32 @@ export class ProviderParser {
         const json = parseJson(payload);
         if (!json) return;
         if (json.error) throw new Error(errorText(json.error));
+        // 先读 usageMetadata：流式最后一块可能只有元数据没有 parts
+        const meta = json.usageMetadata;
+        if (meta && typeof meta === "object") {
+            const input = numOf(meta.promptTokenCount);
+            const candidates = numOf(meta.candidatesTokenCount);
+            const thoughts = numOf(meta.thoughtsTokenCount);
+            const rawTotal = numOf(meta.totalTokenCount);
+            // 兼容不同版本 Gemini：有的 candidatesTokenCount 不含思考 token，有的包含，避免重复算或漏算
+            let output: number;
+            let total: number;
+            if (rawTotal > 0 && rawTotal >= input + candidates + thoughts) {
+                output = candidates + thoughts;
+                total = rawTotal;
+            } else if (rawTotal > 0) {
+                output = Math.max(candidates, rawTotal - input);
+                total = rawTotal;
+            } else {
+                output = candidates + thoughts;
+                total = input + output;
+            }
+            this.usageState.input = input;
+            this.usageState.output = output;
+            this.usageState.total = total;
+            this.usageState.reasoning = thoughts;
+            this.usageState.seen = true;
+        }
         const parts = json.candidates?.[0]?.content?.parts;
         if (!Array.isArray(parts)) return;
         for (const part of parts) {
@@ -558,6 +673,11 @@ function parseJson(payload: string): any {
     } catch {
         return null;
     }
+}
+
+function numOf(v: unknown): number {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 function errorText(err: any): string {

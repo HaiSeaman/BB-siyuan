@@ -2,11 +2,11 @@
 
 > This project does **no GUI click testing** (no windows, no browser, no desktop app). Button clicks are still verified — see section 3.
 
-Current version: **1.5.0** ｜ [中文版](TESTING.md)
+Current version: **1.6.0** ｜ [中文版](TESTING.md)
 
-**Current size: 51 test files / 1524 assertions, all passing.**
+**Current size: 55 test files / 1613 assertions, all passing.**
 
-> Added in v1.5.0: `panel-realpath.test.mjs` now uses `os.tmpdir()` instead of a hardcoded `Z:\siyuan\conf\conf.json`; new `hardening-and-bridge.test.mjs` (29 assertions) covers path traversal blocking, multipart escaping, collision-proof suffixes, `flushSettings`, Vision & protocol fixes, malformed tool-arg rejection (`argsError`), and `siyuan-bridge.ts`.
+> Added in v1.6.0: `usage.test.mjs` (38), `panel-usage.test.mjs` (13), `about.test.mjs` (26), and `panel-about.test.mjs` (12) covering three-protocol usage parsing, image usage & fallback estimates, tool-loop accumulation, cross-year `usage.json` reports, top-bar class isolation, About metadata, and all update-check branches. `usage.ts`, `sessions.ts`, `tool-loop.ts`, and `about.ts` are bundled in `test:build`.
 
 ---
 
@@ -307,7 +307,7 @@ node -e "const fs=require('fs');const p='Z:/siyuan/data/plugins/siyuan-plugin-ai
 
 ## 10. What the numbers mean
 
-**1496 assertions across 50 files** (v1.4.0).
+**1613 assertions across 55 files** (v1.6.0).
 
 The count is not the goal, but it does show one thing: the bigger the change, the more "same input must give same output" assertions are needed to hold it.
 

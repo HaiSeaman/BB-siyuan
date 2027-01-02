@@ -4,6 +4,7 @@ import { migrateSettings } from "./migrate";
 import { normalizeTemplates, type PromptTemplate } from "./templates";
 import { normalizeMcpServers, type McpServer } from "./mcp-manager";
 import { normalizeSessions, type Session } from "./sessions";
+import { normalizeUsageStore, type UsageStore } from "./usage";
 import { setPluginName } from "./net";
 import { selectedNoteText } from "./siyuan-bridge";
 import ChatPanel from "./ui/ChatPanel.svelte";
@@ -12,6 +13,7 @@ const STORAGE_SETTINGS = "settings.json";
 const STORAGE_TEMPLATES = "templates.json";
 const STORAGE_MCP = "mcp.json";
 const STORAGE_SESSIONS = "sessions.json";
+const STORAGE_USAGE = "usage.json";
 
 export default class AIChatPlugin extends Plugin {
     private panel: ChatPanel | null = null;
@@ -22,11 +24,12 @@ export default class AIChatPlugin extends Plugin {
     async onload() {
         setPluginName(this.name);
 
-        const [rawSettings, rawTemplates, rawMcp, rawSessions] = await Promise.all([
+        const [rawSettings, rawTemplates, rawMcp, rawSessions, rawUsage] = await Promise.all([
             this.loadData(STORAGE_SETTINGS).catch(() => null),
             this.loadData(STORAGE_TEMPLATES).catch(() => null),
             this.loadData(STORAGE_MCP).catch(() => null),
             this.loadData(STORAGE_SESSIONS).catch(() => null),
+            this.loadData(STORAGE_USAGE).catch(() => null),
         ]);
 
         initSettings(migrateSettings(rawSettings));
@@ -34,6 +37,7 @@ export default class AIChatPlugin extends Plugin {
         this.templates = templates;
         const mcpServers = normalizeMcpServers(rawMcp);
         const sessions = normalizeSessions(rawSessions);
+        const usageStore = normalizeUsageStore(rawUsage);
 
         const persistSettings = (s: Settings) =>
             this.saveData(STORAGE_SETTINGS, s).catch((err) => {
@@ -53,6 +57,10 @@ export default class AIChatPlugin extends Plugin {
         const persistSessions = (list: Session[]) =>
             this.saveData(STORAGE_SESSIONS, list).catch((err) => {
                 this.showTip("保存历史对话失败：" + (err?.message || err));
+            });
+        const persistUsage = (store: UsageStore) =>
+            this.saveData(STORAGE_USAGE, store).catch((err) => {
+                this.showTip("保存用量统计失败：" + (err?.message || err));
             });
 
         this.addDock({
@@ -81,6 +89,8 @@ export default class AIChatPlugin extends Plugin {
                         persistMcpServers: persistMcp,
                         initialSessions: sessions,
                         persistSessions,
+                        initialUsage: usageStore,
+                        persistUsage,
                         // 图片要存在插件自己的数据目录里，面板得知道自己的目录名
                         pluginName: this.name,
                     },

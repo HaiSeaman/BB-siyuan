@@ -18,6 +18,19 @@
     import { makeContext } from "../template";
     import { buildTurnPlan, type TurnPlan } from "../turnplan";
     import { estimateTokens, isTooLong, tooLongMessage } from "../tokens";
+    import {
+        emptyUsageStore,
+        normalizeUsageStore,
+        recordUsage,
+        makeModelKey,
+        mergeUsage,
+        estimateChatUsage,
+        estimateImageUsage,
+        formatNum,
+        usageTooltip,
+        type TokenUsage,
+        type UsageStore,
+    } from "../usage";
     import { findTemplate, normalizeTemplates, type PromptTemplate } from "../templates";
     import { normalizeMcpServers, toolDisplayName, type McpServer } from "../mcp-manager";
     import { McpManager } from "../mcp-connect";
@@ -81,6 +94,8 @@
     import SettingsPanel from "./Settings.svelte";
     import TemplateManager from "./TemplateManager.svelte";
     import McpSettings from "./McpSettings.svelte";
+    import UsageStats from "./UsageStats.svelte";
+    import AboutPanel from "./About.svelte";
 
     export let initialSettings: Settings;
     export let persist: (s: Settings) => void;
@@ -90,6 +105,9 @@
     export let persistMcpServers: (list: McpServer[]) => void;
     export let initialSessions: Session[];
     export let persistSessions: (list: Session[]) => void;
+    /** 独立账本。老测试不传时默认用空账本，避免破坏旧测试 */
+    export let initialUsage: UsageStore = emptyUsageStore();
+    export let persistUsage: (store: UsageStore) => void = () => {};
     /**
      * 插件目录名。图片要靠它定位插件数据目录。
      * 测试里不传也行，这时存图会报一句"插件名没传进来"。
@@ -104,6 +122,8 @@
         images?: SessionImage[];
         /** 我发消息时带的参考图文件名 */
         refName?: string;
+        /** 这条助手回复消耗的 token 用量 */
+        usage?: TokenUsage;
     }
 
     let cfg: Settings = initialSettings;
@@ -122,8 +142,8 @@
     let input = "";
     let streaming = false;
     let statusText = "";
-    /** 抽屉：设置 / 模板 / MCP / 历史。null = 都关着 */
-    let drawer: "settings" | "templates" | "mcp" | "history" | null = null;
+    /** 抽屉：设置 / 模板 / MCP / 历史 / 统计 / 关于。null = 都关着 */
+    let drawer: "settings" | "templates" | "mcp" | "history" | "stats" | "about" | null = null;
     let abortFn: { abort: () => void } | null = null;
     let scroller: HTMLDivElement;
     let copiedIndex = -1;
@@ -150,6 +170,51 @@
     let sessions: Session[] = normalizeSessions(initialSessions);
     /** 当前对话对应的会话 id；新建对话时换新的 */
     let currentSessionId = "";
+
+    // ---- Token 用量账本 ----
+    let usageStore: UsageStore = normalizeUsageStore(initialUsage);
+
+    /** 记录一次请求的 token 消耗并立刻落盘（独立于历史对话） */
+    function logUsage(apiName: string | undefined, model: string | undefined, usage: TokenUsage | undefined, isImage = false) {
+        if (!usage) return;
+        usageStore = recordUsage(usageStore, {
+            modelKey: makeModelKey(apiName, model),
+            usage,
+            isImage,
+        });
+        persistUsage(usageStore);
+    }
+
+    function clearAllUsage() {
+        usageStore = emptyUsageStore();
+        persistUsage(usageStore);
+        statusText = "已清空全部 token 统计";
+    }
+
+    /** 老旧 OpenAI 兼容中转站不认识 stream_options 报错时，允许自动去掉重试一次 */
+    function isStreamOptionsError(err: string | undefined, status: number | undefined): boolean {
+        const msg = String(err || "");
+        if (/stream_options|include_usage/i.test(msg)) return true;
+        if (status !== 400 && !/\b400\b/.test(msg)) return false;
+        return /unknown parameter|extra inputs are not permitted|unrecognized request argument/i.test(msg);
+    }
+
+    /** 把本轮发给模型的文本拼出来，只在接口未返回真实 usage 时用于字数粗估 */
+    function flattenInputText(system: string, msgs: any[]): string {
+        const parts: string[] = [];
+        if (system) parts.push(system);
+        for (const m of msgs || []) {
+            if (!m) continue;
+            if (typeof m.content === "string" && m.content) parts.push(m.content);
+            if (Array.isArray(m.tool_calls)) {
+                for (const tc of m.tool_calls) {
+                    if (tc?.function?.name) parts.push(tc.function.name);
+                    if (tc?.function?.arguments) parts.push(tc.function.arguments);
+                }
+            }
+        }
+        return parts.join("\n");
+    }
 
     // ---- 生图 / 对话 双模式 ----
     /** 用户手动定的模式。null 表示"跟随当前模型自动判断" */
@@ -323,6 +388,7 @@
             const row: any = { role: m.role, content: m.content, reasoning: m.reasoning };
             if (m.images?.length) row.images = m.images;
             if (m.refName) row.refName = m.refName;
+            if (m.usage) row.usage = m.usage;
             return row;
         });
 
@@ -368,6 +434,7 @@
             reasoning: m.reasoning,
             images: m.images,
             refName: m.refName,
+            usage: m.usage,
         }));
         drawer = null;
         confirmClearHist = null;
@@ -697,6 +764,7 @@
                 messages[userIndex + 1].content = "";
                 messages[userIndex + 1].images = [];
                 messages[userIndex + 1].reasoning = "";
+                messages[userIndex + 1].usage = undefined;
                 messages = messages;
             } else {
                 messages = [
@@ -726,6 +794,8 @@
         // 记住这一轮的 controller：用户点停止后，晚到的结果不能再往界面里写
         const myAbort = genAbort;
         const answerIndex = userIndex + 1;
+        // 锁住当前这一轮占位的助手消息对象，避免异步返回后串写到新对话
+        const lockedImgTarget = messages[answerIndex];
 
         /** 这一轮是不是已经被用户停掉了 */
         const isStopped = () => myAbort.signal.aborted;
@@ -791,10 +861,13 @@
                 saved.push({ path: "", url: u, size: plan.label, prompt: result.revisedPrompt || text });
             }
 
-            const target = messages[answerIndex];
-            if (target) {
-                target.images = saved;
-                target.content = ""; // 图片消息不需要文字，界面按 images 渲染
+            const imgUsage = result.usage || estimateImageUsage(result.revisedPrompt || text);
+            logUsage(runApi.name, runApi.model, imgUsage, true);
+
+            if (lockedImgTarget && messages[answerIndex] === lockedImgTarget) {
+                lockedImgTarget.images = saved;
+                lockedImgTarget.content = ""; // 图片消息不需要文字，界面按 images 渲染
+                lockedImgTarget.usage = imgUsage;
                 messages = messages;
             }
 
@@ -1024,69 +1097,104 @@
             };
 
             let out = "";
+            let optReasoning = "";
             let settled = false;
             let timer: any = null;
             let handle: { abort: () => void } | null = null;
+            let parser = new ProviderParser(
+                apiCfg.protocol,
+                (t) => {
+                    out += t;
+                },
+                (t) => {
+                    optReasoning += t;
+                }
+            );
             const done = (err?: string) => {
                 if (settled) return;
                 settled = true;
                 if (timer) clearTimeout(timer);
                 if (handle && optAbort === handle) optAbort = null;
-                if (err) reject(new Error(err));
-                else resolve(out);
+                if (err) {
+                    reject(new Error(err));
+                    return;
+                }
+                const used =
+                    parser.usage() ||
+                    estimateChatUsage(OPTIMIZE_SYSTEM + "\n" + optimizeUserPrompt(text), out, optReasoning);
+                logUsage(apiCfg.name, model, used, false);
+                resolve(out);
             };
 
-            const parser = new ProviderParser(
-                apiCfg.protocol,
-                (t) => {
-                    out += t;
-                },
-                () => {}
-            );
-
-            let raw = "";
-            try {
-                raw = JSON.stringify(
-                    bodyFor(
-                        apiCfg.protocol,
-                        runCfg,
-                        [{ role: "user", content: optimizeUserPrompt(text) }],
-                        OPTIMIZE_SYSTEM
-                    )
+            const startOpt = (omitStreamOptions: boolean) => {
+                parser = new ProviderParser(
+                    apiCfg.protocol,
+                    (t) => {
+                        out += t;
+                    },
+                    (t) => {
+                        optReasoning += t;
+                    }
                 );
-            } catch (e: any) {
-                reject(new Error("拼请求出错：" + (e?.message || e)));
-                return;
-            }
-
-            handle = streamChat(
-                {
-                    url: endpointFor(apiCfg.protocol, apiCfg.baseURL, model),
-                    headers: headersFor(apiCfg.protocol, apiCfg),
-                    body: raw,
-                },
-                {
-                    onDelta: (chunk) => {
-                        if (settled) return;
-                        try {
-                            parser.push(chunk);
-                        } catch (e: any) {
-                            done(String(e?.message || e));
-                        }
-                    },
-                    onEnd: (err) => {
-                        if (settled) return;
-                        try {
-                            parser.end();
-                        } catch (e: any) {
-                            done(String(e?.message || e));
-                            return;
-                        }
-                        done(err);
-                    },
+                let raw = "";
+                try {
+                    raw = JSON.stringify(
+                        bodyFor(
+                            apiCfg.protocol,
+                            runCfg,
+                            [{ role: "user", content: optimizeUserPrompt(text) }],
+                            OPTIMIZE_SYSTEM,
+                            [],
+                            omitStreamOptions ? { omitStreamOptions: true } : {}
+                        )
+                    );
+                } catch (e: any) {
+                    done("拼请求出错：" + (e?.message || e));
+                    return;
                 }
-            );
-            optAbort = handle;
+
+                handle = streamChat(
+                    {
+                        url: endpointFor(apiCfg.protocol, apiCfg.baseURL, model),
+                        headers: headersFor(apiCfg.protocol, apiCfg),
+                        body: raw,
+                    },
+                    {
+                        onDelta: (chunk) => {
+                            if (settled) return;
+                            try {
+                                parser.push(chunk);
+                            } catch (e: any) {
+                                done(String(e?.message || e));
+                            }
+                        },
+                        onEnd: (err, status) => {
+                            if (settled) return;
+                            if (
+                                err &&
+                                !omitStreamOptions &&
+                                apiCfg.protocol === "openai" &&
+                                !out &&
+                                !optReasoning &&
+                                isStreamOptionsError(err, status)
+                            ) {
+                                startOpt(true);
+                                return;
+                            }
+                            try {
+                                parser.end();
+                            } catch (e: any) {
+                                done(String(e?.message || e));
+                                return;
+                            }
+                            done(err);
+                        },
+                    }
+                );
+                optAbort = handle;
+            };
+
+            startOpt(false);
 
             // 兜底：90 秒还没结果就放弃，避免按钮一直转
             timer = setTimeout(() => {
@@ -1531,6 +1639,10 @@
             ? "MCP 服务器"
             : drawer === "history"
             ? "历史对话"
+            : drawer === "stats"
+            ? "用量统计"
+            : drawer === "about"
+            ? "关于"
             : "";
 
     $: mcpReady = mcpStates.filter((s) => s.status === "ready").length;
@@ -1833,85 +1945,154 @@
         // 本轮对话开始时的那套 API 就锁在这里。中途切到别的 API 不该影响已经发出去的这一轮。
         const runApi = activeApi($settings);
         const runCfg = { ...$settings, ...runApi, model: runApi.model };
+        // 锁住发起这一轮时的消息对象引用，防止用户停止并立刻开新对话时把旧用量串写到新消息上
+        const lockedTarget = messages[displayIndex];
 
-        return (msgs: any[], tools: any[], handlers: any): Promise<{ content: string; toolCalls: any[] }> => {
+        return (msgs: any[], tools: any[], handlers: any): Promise<{ content: string; toolCalls: any[]; usage?: TokenUsage }> => {
             return new Promise((resolve, reject) => {
                 let roundContent = "";
-                const parser = new ProviderParser(
+                let roundReasoning = "";
+                let parser = new ProviderParser(
                     runApi.protocol,
                     (t) => {
                         roundContent += t;
                         handlers.onDelta({ content: t });
                     },
-                    (t) => handlers.onDelta({ reasoning: t })
+                    (t) => {
+                        roundReasoning += t;
+                        handlers.onDelta({ reasoning: t });
+                    }
                 );
 
-                let raw = "";
-                try {
-                    raw = JSON.stringify(bodyFor(runApi.protocol, runCfg, msgs, system, tools));
-                } catch (e: any) {
-                    reject(new Error("拼请求出错：" + (e?.message || e)));
-                    return;
-                }
-
                 let settled = false;
+                let activeHandle: { abort: () => void } | null = null;
+                const commitRoundUsage = (usage: TokenUsage | undefined) => {
+                    if (!usage) return;
+                    logUsage(runApi.name, runApi.model, usage, false);
+                    if (lockedTarget && messages[displayIndex] === lockedTarget) {
+                        lockedTarget.usage = mergeUsage(lockedTarget.usage, usage);
+                        messages = messages;
+                    }
+                };
                 const done = (err?: string) => {
                     if (settled) return;
                     settled = true;
+                    const parsedUsage = parser.usage();
                     if (err) {
+                        // 停止或中断时若已有输出内容，也按估算兜底入账；未吐字的失败请求不乱记
+                        if (parsedUsage) {
+                            commitRoundUsage(parsedUsage);
+                        } else if (roundContent || roundReasoning) {
+                            commitRoundUsage(estimateChatUsage(flattenInputText(system, msgs), roundContent, roundReasoning));
+                        }
                         reject(new Error(err));
                         return;
                     }
-                    // 把这一轮模型吐出的文字一起带回工具循环，保证下一轮历史记忆完整
+                    const roundUsage =
+                        parsedUsage ||
+                        estimateChatUsage(flattenInputText(system, msgs), roundContent, roundReasoning);
+                    commitRoundUsage(roundUsage);
+                    // 把这一轮模型吐出的文字与用量一起带回工具循环，保证下一轮历史记忆与总账完整
                     resolve({
                         content: roundContent,
                         toolCalls: parser.toolCalls(),
+                        usage: roundUsage,
                     });
                 };
 
-                const handle = streamChat(
-                    {
-                        url: endpointFor(runApi.protocol, runApi.baseURL, runApi.model),
-                        headers: headersFor(runApi.protocol, runApi),
-                        body: raw,
-                    },
-                    {
-                        onDelta: (chunk) => {
-                            if (settled) return;
-                            try {
-                                parser.push(chunk);
-                            } catch (e: any) {
-                                done(String(e?.message || e));
-                            }
+                const startRound = (omitStreamOptions: boolean) => {
+                    parser = new ProviderParser(
+                        runApi.protocol,
+                        (t) => {
+                            roundContent += t;
+                            handlers.onDelta({ content: t });
                         },
-                        onEnd: (err) => {
-                            if (settled) return;
-                            try {
-                                parser.end();
-                            } catch (e: any) {
-                                done(String(e?.message || e));
-                                return;
-                            }
-                            done(err);
-                        },
+                        (t) => {
+                            roundReasoning += t;
+                            handlers.onDelta({ reasoning: t });
+                        }
+                    );
+                    let raw = "";
+                    try {
+                        raw = JSON.stringify(
+                            bodyFor(
+                                runApi.protocol,
+                                runCfg,
+                                msgs,
+                                system,
+                                tools,
+                                omitStreamOptions ? { omitStreamOptions: true } : {}
+                            )
+                        );
+                    } catch (e: any) {
+                        done("拼请求出错：" + (e?.message || e));
+                        return;
                     }
-                );
+
+                    activeHandle = streamChat(
+                        {
+                            url: endpointFor(runApi.protocol, runApi.baseURL, runApi.model),
+                            headers: headersFor(runApi.protocol, runApi),
+                            body: raw,
+                        },
+                        {
+                            onDelta: (chunk) => {
+                                if (settled) return;
+                                try {
+                                    parser.push(chunk);
+                                } catch (e: any) {
+                                    done(String(e?.message || e));
+                                }
+                            },
+                            onEnd: (err, status) => {
+                                if (settled) return;
+                                // 老旧 OpenAI 中转站不认识 stream_options 报 400 且未吐字时，去掉重试一次
+                                if (
+                                    err &&
+                                    !omitStreamOptions &&
+                                    runApi.protocol === "openai" &&
+                                    !roundContent &&
+                                    !roundReasoning &&
+                                    isStreamOptionsError(err, status)
+                                ) {
+                                    startRound(true);
+                                    return;
+                                }
+                                try {
+                                    parser.end();
+                                } catch (e: any) {
+                                    done(String(e?.message || e));
+                                    return;
+                                }
+                                done(err);
+                            },
+                        }
+                    );
+                };
+
+                const stopActive = () => {
+                    activeHandle?.abort();
+                };
+                const sig = handlers?.signal as AbortSignal | undefined;
+                if (sig?.aborted) {
+                    done("已停止");
+                    return;
+                }
+
+                startRound(false);
 
                 // 用户点「停止」时，把底层请求也掐掉，不然它还在后台拉数据
-                const sig = handlers?.signal as AbortSignal | undefined;
                 if (sig) {
                     if (sig.aborted) {
-                        handle.abort();
+                        stopActive();
                         done("已停止");
                     } else {
                         sig.addEventListener("abort", () => {
-                            handle.abort();
+                            stopActive();
                             done("已停止");
                         }, { once: true });
                     }
                 }
-
-                void displayIndex;
             });
         };
     }
@@ -2072,6 +2253,7 @@
         if (messages[i + 1]?.role === "assistant") {
             messages[i + 1].content = "";
             messages[i + 1].reasoning = "";
+            messages[i + 1].usage = undefined;
             messages = messages;
         } else {
             messages = [...messages.slice(0, i + 1), { role: "assistant", content: "", reasoning: "" }, ...messages.slice(i + 1)];
@@ -2295,10 +2477,36 @@
                 历史{#if sessions.length}<span class="pill-num">{sessions.length}</span>{/if}
             </button>
             <button class="icon-btn" on:click={() => openDrawer("templates")} title="提示词模板管理">管理</button>
+            <button
+                class="icon-btn stats"
+                class:active={drawer === "stats"}
+                on:click={() => openDrawer(drawer === "stats" ? null : "stats")}
+                title="用量统计"
+                aria-label="用量统计"
+            >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5 20v-7" />
+                    <path d="M12 20V5" />
+                    <path d="M19 20v-10" />
+                </svg>
+            </button>
             <button class="icon-btn gear" on:click={() => openDrawer("settings")} title="设置" aria-label="设置">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <circle cx="12" cy="12" r="3" />
                     <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+                </svg>
+            </button>
+            <button
+                class="icon-btn about"
+                class:active={drawer === "about"}
+                on:click={() => openDrawer(drawer === "about" ? null : "about")}
+                title="关于"
+                aria-label="关于"
+            >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9" />
+                    <path d="M12 11v5" />
+                    <circle cx="12" cy="7.5" r="0.6" fill="currentColor" stroke="none" />
                 </svg>
             </button>
         </div>
@@ -2469,12 +2677,25 @@
                                 {/if}
                             {/if}
                             {#if m.content && !streaming && !m.images?.length}
-                                <div class="ai-actions">
-                                    <button class="copy" on:click={() => copyOne(i)}>
-                                        {copiedIndex === i ? "已复制" : "复制"}
-                                    </button>
-                                    <button class="copy" on:click={() => insertReply(i)} title="插入到当前思源笔记光标处或末尾">插入笔记</button>
-                                    <button class="copy" on:click={() => saveReplyAsDoc(i)} title="新建一篇思源文档保存此回复">存为新笔记</button>
+                                <div class="ai-footer">
+                                    <div class="ai-actions">
+                                        <button class="copy" on:click={() => copyOne(i)}>
+                                            {copiedIndex === i ? "已复制" : "复制"}
+                                        </button>
+                                        <button class="copy" on:click={() => insertReply(i)} title="插入到当前思源笔记光标处或末尾">插入笔记</button>
+                                        <button class="copy" on:click={() => saveReplyAsDoc(i)} title="新建一篇思源文档保存此回复">存为新笔记</button>
+                                    </div>
+                                    {#if m.usage}
+                                        <div class="msg-usage" title={usageTooltip(m.usage)}>
+                                            {m.usage.estimated ? "~" : ""}入 {formatNum(m.usage.input)} · 出 {formatNum(m.usage.output)} · 总 {formatNum(m.usage.total)}
+                                        </div>
+                                    {/if}
+                                </div>
+                            {:else if m.images?.length && m.usage}
+                                <div class="ai-footer img-footer">
+                                    <div class="msg-usage" title={usageTooltip(m.usage)}>
+                                        {m.usage.estimated ? "~" : ""}入 {formatNum(m.usage.input)} · 出 {formatNum(m.usage.output)} · 总 {formatNum(m.usage.total)}
+                                    </div>
                                 </div>
                             {/if}
                         {:else}
@@ -2788,7 +3009,7 @@
                     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
                 </button>
             </div>
-            <div class="drawer-body">
+            <div class="drawer-body" class:about-body={drawer === "about"}>
                 {#if drawer === "settings"}
                     <SettingsPanel {persist} busy={busyAny} />
                 {:else if drawer === "templates"}
@@ -2801,6 +3022,10 @@
                         onChange={onMcpChanged}
                         onTest={connectMcp}
                     />
+                {:else if drawer === "stats"}
+                    <UsageStats store={usageStore} onClear={clearAllUsage} />
+                {:else if drawer === "about"}
+                    <AboutPanel onClose={() => (drawer = null)} />
                 {:else if drawer === "history"}
                     <div class="hist-list">
                         <button class="new-chat" on:click={() => { newChat(); drawer = null; }}>+ 新对话</button>
@@ -3005,9 +3230,16 @@
         background: var(--ai-soft);
         color: var(--ai-ink);
     }
-    .icon-btn.gear {
+    .icon-btn.gear,
+    .icon-btn.stats,
+    .icon-btn.about {
         width: 28px;
         padding: 0;
+    }
+    .icon-btn.stats.active,
+    .icon-btn.about.active {
+        background: var(--ai-accent-soft);
+        color: var(--ai-accent);
     }
     .pill-num {
         display: inline-flex;
@@ -3464,6 +3696,32 @@
     .copy:hover {
         border-color: var(--ai-accent);
         color: var(--ai-accent);
+    }
+    .ai-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 6px 10px;
+        margin-top: 7px;
+    }
+    .ai-footer.img-footer {
+        justify-content: flex-end;
+        margin-top: 5px;
+    }
+    .ai-footer .copy {
+        margin-top: 0;
+    }
+    .msg-usage {
+        margin-left: auto;
+        font-size: 11px;
+        line-height: 1.4;
+        font-variant-numeric: tabular-nums;
+        color: var(--ai-muted);
+        opacity: 0.78;
+        white-space: nowrap;
+        user-select: text;
+        cursor: help;
     }
     .ai-actions,
     .mine-actions {
@@ -4185,6 +4443,11 @@
         flex: 1;
         overflow-y: auto;
         min-height: 0;
+    }
+    .drawer-body.about-body {
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
     }
 
     /* ---------- 历史列表 ---------- */

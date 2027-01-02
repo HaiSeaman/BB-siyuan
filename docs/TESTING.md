@@ -2,11 +2,11 @@
 
 > 这个项目按铁律**不做 GUI 点击测试**（不弹窗、不开浏览器、不启桌面软件）。但界面按钮能不能点，照样能验证 —— 见第三节。
 
-当前版本：**1.5.0** ｜ [English](TESTING.en.md)
+当前版本：**1.6.0** ｜ [English](TESTING.en.md)
 
-**当前规模：51 个测试文件 / 1524 项断言，全部通过。**
+**当前规模：55 个测试文件 / 1613 项断言，全部通过。**
 
-> v1.5.0 补充：`panel-realpath.test.mjs` 已改为 `os.tmpdir()` 跨平台临时目录，不再依赖本机 `Z:\siyuan\conf\conf.json`；新增 `hardening-and-bridge.test.mjs`（29 项断言）覆盖路径穿越拦截、multipart 转义、防撞名后缀、`flushSettings`、Gemini/OpenAI/Anthropic Vision 与协议细节、损坏工具参数 `argsError` 拦截以及 `siyuan-bridge.ts`。
+> v1.6.0 补充：新增 `usage.test.mjs`（38 项）、`panel-usage.test.mjs`（13 项）、`about.test.mjs`（26 项）、`panel-about.test.mjs`（12 项），覆盖三家协议 `usage` 解析、生图用量与估算兜底、多轮工具累加、独立账本跨年汇总与清空隔离、顶栏图标隔离、关于页 MIT/署名与检查更新全分支；`npm run test:build` 中 `usage.ts`、`sessions.ts`、`tool-loop.ts`、`about.ts` 改为 `--bundle` 打包。
 
 ---
 
@@ -327,7 +327,7 @@ node -e "const fs=require('fs');const p='Z:/siyuan/data/plugins/siyuan-plugin-ai
 
 ## 十、测试数量的意义
 
-**1496 项 / 50 个文件**（v1.4.0）。
+**1613 项 / 55 个文件**（v1.6.0）。
 
 数量不是目标，但它能说明一件事：改动越大，越需要「同样的输入必须得到同样的输出」来兜住。
 

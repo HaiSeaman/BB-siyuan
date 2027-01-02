@@ -9,6 +9,8 @@
  *   图生图  POST {base}/images/edits         multipart/form-data（image + prompt + size）
  */
 
+import type { TokenUsage } from "./usage";
+
 /** 界面上可选的比例。顺序就是菜单里的顺序 */
 export const RATIOS = [
     "1:1",
@@ -319,6 +321,8 @@ export interface ImageResult {
     urls: string[];
     /** 服务商改写过提示词（gpt-image-1 会） */
     revisedPrompt: string;
+    /** 部分生图接口（如 gpt-image-1）会返回真实 token 用量 */
+    usage?: TokenUsage;
 }
 
 /** 把 base64 图片拼成能显示的 data URL */
@@ -364,6 +368,16 @@ export function parseImageResponse(raw: any): ImageResult {
         if (url) out.dataUrls.push(url);
         if (item && typeof item.revised_prompt === "string" && item.revised_prompt) {
             out.revisedPrompt = item.revised_prompt;
+        }
+    }
+    const u = raw?.usage;
+    if (u && typeof u === "object") {
+        const toNum = (v: unknown) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0);
+        const input = toNum(u.input_tokens ?? u.prompt_tokens);
+        const output = toNum(u.output_tokens ?? u.completion_tokens);
+        const total = toNum(u.total_tokens) || input + output;
+        if (input > 0 || output > 0 || total > 0) {
+            out.usage = { input, output, total };
         }
     }
     return out;

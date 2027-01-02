@@ -2,9 +2,9 @@
 
 > 面向要改这个插件的人（包括以后的我）。读完能知道：数据长什么样、请求怎么发出去、生图怎么落地、哪些地方有坑不能碰。
 
-当前版本：**1.5.0** ｜ [English](ARCHITECTURE.en.md)
+当前版本：**1.6.0** ｜ [English](ARCHITECTURE.en.md)
 
-**相关文档：** [功能说明（中文）](../README.zh-CN.md) ｜ [Features (English)](../README.md) ｜ [测试指南](TESTING.md) ｜ [版本记录](CHANGELOG.md) ｜ [发布说明](RELEASE-v1.5.0.md)
+**相关文档：** [功能说明（中文）](../README.zh-CN.md) ｜ [Features (English)](../README.md) ｜ [测试指南](TESTING.md) ｜ [版本记录](CHANGELOG.md) ｜ [发布说明](RELEASE-v1.6.0.md)
 
 ---
 
@@ -25,7 +25,7 @@
 - 网络全部收在 `src/net.ts` 一个文件里，界面只调 `streamChat` / `fetchOnce` / `fetchBinary`。
 - `src/ui/*.svelte` 只负责显示和交互，业务判断都下沉到 `.ts`。
 
-### 模块地图（v1.5.0）
+### 模块地图（v1.6.0）
 
 | 文件 | 职责 | 纯逻辑 |
 |---|---|---|
@@ -44,7 +44,15 @@
 | `migrate.ts` | 老配置迁移（复用 `image.ts` 枚举） | 是 |
 | `template.ts` / `templates.ts` / `turnplan.ts` | 模板与请求组装 | 是 |
 | `tokens.ts` / `errors.ts` | CJK/ASCII 区分 token 粗估、报错翻译 | 是 |
-| `mcp-*.ts` / `tool-loop.ts` | MCP 各传输层、`isWriteLike` 写保护与工具循环 | 大部分是 |
+| `usage.ts` | **Token 账本**：`usage.json` 清洗、估算兜底、多轮合并、本地日/周/月/年聚合与模型排行 | 是 |
+| `about.ts` | **关于与更新**：读取 `plugin.json` 单一版本真源、SemVer 比较、URL 守卫与 GitHub Releases 检查 | 是（可注入 `fetcher`） |
+| `mcp-*.ts` / `tool-loop.ts` | MCP 各传输层、`isWriteLike` 写保护与工具循环（累加多轮 `usage`） | 大部分是 |
+
+> **v1.6.0 架构与存储要点：**
+> - 全部持久化数据均写入思源官方私有目录 `data/storage/petal/siyuan-plugin-ai-chat/`（`settings.json`、`templates.json`、`mcp.json`、`sessions.json`、`usage.json` 与 `images/`）。该目录默认随思源自带的 S3 / WebDAV 同步加密保存（除非被 `data/.siyuan/syncignore` 手动排除）；插件无需自建 WebDAV 同步客户端。
+> - `src/providers.ts` 解析三家真实 `usage`（OpenAI 默认带 `stream_options.include_usage` 并支持 400/不识别参数单次去参重试与分片更新；Anthropic 按字段覆盖防翻倍且纳入缓存读写；Gemini 兼容 `candidatesTokenCount` 含/不含 `thoughtsTokenCount`）；`src/image.ts` 解析生图返回的 `usage`。
+> - `src/ui/UsageStats.svelte` 与 `src/ui/About.svelte` 均直接复用 `--ai-*` scoped 令牌，零额外图表或 UI 依赖。
+> - 顶栏「用量统计」与「关于」使用独立类名 `.icon-btn.stats` / `.icon-btn.about`，避免影响 `.icon-btn.gear` 语义与既有测试。
 
 > **v1.5.0 UI 与安全要点：**
 > - `src/ui/ChatPanel.svelte` 采用 scoped `--ai-*` 设计令牌、方案 A 模式分流、一体化输入舱与全高覆盖抽屉（`.picker-layer` 仍保留 `top: 40px; pointer-events: none` 安全边界）。
@@ -489,3 +497,7 @@ npm run pack    → siyuan-plugin-ai-chat-v<version>.zip（plugin.json 必须在
 14. **`imagesFolderHint`（绝对）和 `dataRoot`（相对）不能混用**。
 15. **生图的 `finally` 里清 `generating` 必须有守卫** —— 否则停止后立刻重发生会并发两轮。
 16. **正文插图搬盘的文件名必须带下标** —— 固定传 1 会让同一条消息里的多张图互相覆盖。
+17. **Token 统计必须走独立 `usage.json`** —— 绝不能只遍历 `sessions.json`（有 30 条上限，且清空历史会丢失统计）。
+18. **顶栏新图标按钮不能复用 `.gear` 类名** —— `.icon-btn.gear` 专指「设置」按钮，新增按钮用 `.stats` / `.about`。
+19. **异步写入消息 `usage` 前必须锁定消息对象引用** —— 防止停止并立刻开新对话时串写到新消息。
+20. **外部链接与版本号单一真源** —— `about.ts` 统一从 `plugin.json` 读取版本，外部打开 URL 必经 `safeHttpUrl()` 校验。
